@@ -1,0 +1,42 @@
+# Byte-compiled / optimized files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments (`uv sync` creates .venv here)
+.venv/
+venv/
+env/
+ENV/
+
+# Build output
+build/
+dist/
+*.egg-info/
+
+# PyInstaller work files (the release spec under packaging/ is tracked)
+*.manifest
+*.spec
+!packaging/**/*.spec
+
+# Test and tool caches
+.pytest_cache/
+.hypothesis/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db

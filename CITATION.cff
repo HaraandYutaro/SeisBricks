@@ -1,0 +1,25 @@
+# Citing SeisBricks is a request, not a condition of the License (Apache-2.0).
+cff-version: 1.2.0
+message: >-
+  If you use SeisBricks in work that you publish, please mention it using the
+  information below. This is a request, not a condition of the License.
+title: "SeisBricks (free edition)"
+abstract: >-
+  Seismic data processing and surface-wave analysis for shallow seismic surveys:
+  SEG-2 and npz input, trace editing, filtering, spectra, CMP cross-correlation
+  gathers, dispersion curves, and Rayleigh/Love inversion to Vs profiles.
+type: software
+authors:
+  - family-names: "Hara"
+    given-names: "Yutaro"
+    orcid: "https://orcid.org/0009-0006-4665-7958"
+repository-code: "https://github.com/HaraandYutaro/SeisBricks"
+version: "0.1.0"
+date-released: "2026-10-03"
+license: Apache-2.0
+keywords:
+  - seismic
+  - surface wave
+  - dispersion curve
+  - Rayleigh wave
+  - shallow seismic survey

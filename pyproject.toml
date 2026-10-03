@@ -1,0 +1,40 @@
+[project]
+name = "seisbricks-free"
+version = "0.1.0"
+description = "SeisBricks free edition: seismic data processing and surface-wave analysis"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "scipy",
+    "matplotlib",
+    "openpyxl",
+    "numba",
+    "plotly>=6.5.2",
+    "disba>=0.7.0",
+    "pyside6",
+    "pyqtgraph",
+    "pydantic",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.5",
+    "hypothesis",
+    "pytest-qt",
+]
+# Release tooling: installed into a separate build environment only.
+build = [
+    "pyinstaller>=6.10",
+    "pyinstaller-hooks-contrib>=2025.1",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
