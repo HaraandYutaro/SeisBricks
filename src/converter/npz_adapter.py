@@ -4,7 +4,7 @@ Minimal npz read adapter for the SEG-2 / JSON sidecar input refactor.
 
 This module is the dedicated **npz physical I/O boundary** introduced as
 Slice A of the SEG-2 / JSON sidecar input refactor (see
-``private/docs/ai_refactor.md`` §3 and the "SEG-2 / JSON sidecar input
+``rules/ai_refactor.md`` §3 and the "SEG-2 / JSON sidecar input
 refactor plan" section). Its sole responsibility is to encapsulate the
 ``np.load(..., allow_pickle=True)`` call and the associated file-handle
 context management behind a single read entry point.

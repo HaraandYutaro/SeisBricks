@@ -22,7 +22,7 @@ The ``goRequested`` / ``changeRequested`` / ``exitRequested`` /
 ``cancelRequested`` signals are unchanged from the four-button era —
 ``MainWindow``'s wiring and the mode semantics it encodes still key off
 which one fires, only the widgets that used to fire them one-to-one are
-gone. See ``docs/ui/prompts/prompt9.md``「仕様の衝突と解決 (1)」.
+gone. See ``archive/finished_tasks/ui/prompts_claude/prompt9.md``「仕様の衝突と解決 (1)」.
 
 The panel therefore has exactly two states, matching ``Seismo_UI.pdf``
 p.24-27: **挿入モード** (a tool is picked from ``Tools``; ``apply_button``

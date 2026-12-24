@@ -43,11 +43,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.seisbricks.app.geometry_frame import GeometryFrame
 from src.seisbricks.app.plot_settings import PlotSettings, sanitized
 from src.seisbricks.app.section_frame import SectionFrame
 from src.seisbricks.app.spectrum_frame import build_spectrum_frame
 from src.seisbricks.app.view_state import DISPLAY_FORMAT_NAMES, DisplayFormat
 from src.seisbricks.app.waveform_frame import WaveformFrame
+from src.seisbricks.ui.output.figure_capture import CaptureSource
+from src.seisbricks.ui.output.geometry_window import GeometryWindow
 from src.seisbricks.ui.output.image_view import ImageFrameView
 from src.seisbricks.ui.output.mpl_host import MplHost
 from src.seisbricks.ui.output.plot_settings_apply import (
@@ -67,6 +70,10 @@ NO_SPECTRUM_REASON = "このデータではスペクトルを計算できませ�
 ``_spectra_core`` / ``_fk_core`` を持たないデータ (合成データなど) では
 **窓の中央にこれを出す** —— ボタンは押せるが断る、が方針であり、
 黙って空のプロットにはしない。"""
+
+NO_GEOMETRY_REASON = "センサー位置の情報が無いため、ジオメトリを表示できません。"
+"""ジオメトリを断る理由 (prompt51)。``GeometryFrame`` が作れない
+(未実行・``distance``/``source`` が無い・測線が矛盾) ときに tooltip へ出す。"""
 
 
 class WaveformWindow(QDialog):
@@ -245,6 +252,7 @@ class WaveformWindow(QDialog):
             self.preview_toolbar.sectionViewSelected.connect(
                 self.sectionViewSelected
             )
+            self.preview_toolbar.geometryRequested.connect(self.open_geometry)
             self.toolbar_layout.addWidget(self.preview_toolbar)
             self.heading_label.setVisible(True)
             # 題が 2 つ出ないように、プロットの内側の題は消す (確認事項(6))。
@@ -257,6 +265,12 @@ class WaveformWindow(QDialog):
                 self.view, window=self, parent=self.toolbar_widget
             )
             self.toolbar_layout.addWidget(self.pg_toolbar)
+        # 保存は「いま見えている絵」を写す (スペクトル・matplotlib 表示も)。
+        (
+            self.pg_toolbar
+            if self.pg_toolbar is not None
+            else self.preview_toolbar.pg_toolbar
+        ).set_capture_source(self._capture_source)
         root.addWidget(self.toolbar_widget)
 
         self._closed = False
@@ -296,6 +310,12 @@ class WaveformWindow(QDialog):
         :meth:`set_default_cmap` が窓を開く側 (``MainWindow``) から
         差し込む。``NMO correction result`` だけ ``"gray"`` になる。
         """
+
+        self._geometry_frame: GeometryFrame | None = None
+        """最後に ``set_geometry_frame`` で受けた材料 (prompt51 D5)。"""
+        self.geometry_window: GeometryWindow | None = None
+        """押すたびに開く別窓。初回 ``open_geometry`` で作り、以後は再利用
+        する (D7)。"""
 
     # -- 下段ナビゲータ (prompt18 タスク4) --------------------------------
     def set_navigator(self, widget: QWidget) -> None:
@@ -494,6 +514,40 @@ class WaveformWindow(QDialog):
         if self._display_format != "waveform":
             self._show_spectrum()
 
+    # -- ジオメトリ (prompt51) --------------------------------------------
+    def set_geometry_frame(self, frame: GeometryFrame | None) -> None:
+        """ジオメトリの材料を渡す (``StudioController`` が実行のたびに)。
+
+        ボタンの可否は材料の有無で決める。すでに別窓が開いていれば
+        その場で描き直す (``set_spectrum_source`` と同じ分離)。
+        """
+        self._geometry_frame = frame
+        if self.preview_toolbar is not None:
+            self.preview_toolbar.set_geometry_available(
+                frame is not None,
+                reason="" if frame is not None else NO_GEOMETRY_REASON,
+            )
+        if self.geometry_window is not None:
+            self.geometry_window.set_frame(frame)
+
+    @property
+    def geometry_frame(self) -> GeometryFrame | None:
+        return self._geometry_frame
+
+    def open_geometry(self) -> GeometryWindow | None:
+        """``ジオメトリ`` ボタンが押された。別窓を出す (1 つだけ再利用, D7)。"""
+        if self._geometry_frame is None:
+            return None
+        if self.geometry_window is None:
+            self.geometry_window = GeometryWindow(
+                self, title=f"ジオメトリ — {self.windowTitle()}"
+            )
+        self.geometry_window.set_frame(self._geometry_frame)
+        self.geometry_window.show()
+        self.geometry_window.raise_()
+        self.geometry_window.activateWindow()
+        return self.geometry_window
+
     def set_display_format(
         self, fmt: DisplayFormat, frame: WaveformFrame | None = None
     ) -> None:
@@ -547,6 +601,33 @@ class WaveformWindow(QDialog):
         self._stack.setCurrentWidget(view)
         self._refresh_heading()
         self._apply_plot_settings()
+
+    def _capture_source(self) -> CaptureSource | None:
+        """画像保存の取り込み元 (いま ``_stack`` に見えている絵)。"""
+        current = self._stack.currentWidget()
+        if self.image_view is not None and current is self.image_view:
+            return CaptureSource(
+                self.image_view.plot_item, base=self.image_view, settings=self._plot_settings
+            )
+        if self.mpl_host is not None and current is self.mpl_host:
+            axes = self.mpl_host.figure.axes
+            if not axes:
+                return None
+            ax = axes[0]
+            return CaptureSource(
+                self.view.plot_item,
+                base=self.view,
+                settings=self._plot_settings,
+                view_range=(
+                    tuple(sorted(ax.get_xlim())),
+                    tuple(sorted(ax.get_ylim())),
+                ),
+            )
+        if current is self.view:
+            return CaptureSource(
+                self.view.plot_item, base=self.view, settings=self._plot_settings
+            )
+        return None  # 理由の表示など
 
     def _ensure_image_view(self) -> ImageFrameView:
         if self.image_view is None:
@@ -736,6 +817,8 @@ class WaveformWindow(QDialog):
                 # 描画パレットを置き去りにしない (DispersionPickingWindow
                 # が ``_settings_popover`` にしているのと同じ後始末)。
                 self.preview_toolbar.close_popover()
+            if self.geometry_window is not None:
+                self.geometry_window.close()
             self.closed.emit()
         super().closeEvent(event)
 

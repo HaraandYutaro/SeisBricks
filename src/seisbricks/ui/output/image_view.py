@@ -434,6 +434,20 @@ class ImageFrameView(QWidget):
         return (low, high)
 
     @property
+    def colorbar_label(self) -> str:
+        """いまカラーバーに出しているラベル (上書きが無ければ ``frame.value_label``)。"""
+        if self._colorbar_label:
+            return self._colorbar_label
+        return self._frame.value_label if self._frame is not None else ""
+
+    def export_skip_items(self) -> tuple[object, ...]:
+        """画像保存 (``figure_capture``) が重ね描きとして写さない自前アイテム。
+
+        マーカーと凡例は重ね描きとして写すので含めない (plan52 D-9)。
+        """
+        return (self._image, self._stale_label)
+
+    @property
     def plot_widget(self) -> pg.GraphicsLayoutWidget:
         return self._layout_widget
 

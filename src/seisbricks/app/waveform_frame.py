@@ -8,7 +8,7 @@ in ``ui/output/``.
 Axis resolution deliberately reproduces the existing conventions rather than
 inventing new ones (prompt3.md タスク4):
 
-* ``fs`` / ``dt`` / ``interval`` / ``source_x`` / ``distance`` come from the
+* ``fs`` / ``dt`` / ``interval`` / ``source`` / ``distance`` come from the
   same ``getattr`` defaults as
   ``src/plotting/wrapper.py::PlotterWrapperMixin._resolve_metadata``.
 * the time slice + ``t_sec`` are ``wrapper.py::seismogram``'s.
@@ -20,7 +20,7 @@ inventing new ones (prompt3.md タスク4):
 
 The one thing this adds on top is ``horizontal``: whether ``spacing_array``
 is a horizontal coordinate (``"x"``), an along-line arc length (``"s"``), or
-a bare channel index (``"index"``). ``docs/ui/sensor_geometry_schema.md`` §1
+a bare channel index (``"index"``). ``specs/ui/sensor_geometry_schema.md`` §1
 forbids mixing ``x`` and ``s`` silently, so the axis label must say which
 one is on screen; ``SensorGeometry.coordinate_system.horizontal`` decides it
 when a geometry is available, and schema §2's npz rule
@@ -46,7 +46,7 @@ _LABELS: dict[Horizontal, str] = {
     # prompt18 確認事項(5): CMP ギャザーの横軸は測線上の位置ではなく
     # **ショット-受振器間のオフセット**。既存 3 種のどれでもないので、
     # 自由文字列で上書きできるようにするのではなく種類を 1 つ足す
-    # (docs/ui/sensor_geometry_schema.md §1「座標系を黙って混ぜない」)。
+    # (specs/ui/sensor_geometry_schema.md §1「座標系を黙って混ぜない」)。
     "offset": "オフセット [m]",
 }
 
@@ -65,7 +65,9 @@ class WaveformFrame:
     """(n_traces,) horizontal position of each trace."""
 
     interval: float
-    source_x: float | None
+    source: float | None
+    """Source position on the same arc-length axis as ``spacing_array``."""
+
     horizontal: Horizontal
     title: str
     name: str
@@ -128,7 +130,7 @@ def build_waveform_frame(
     fs = float(getattr(data, "fs", 1.0))
     dt = 1.0 / fs
     interval = float(getattr(data, "interval", 1.0))
-    source_x = getattr(data, "source_x", None)
+    source = getattr(data, "source", None)
     distance = getattr(data, "distance", None)
 
     n_samples = values.shape[1]
@@ -150,7 +152,7 @@ def build_waveform_frame(
         t_sec=t_sec,
         spacing_array=spacing_array,
         interval=interval,
-        source_x=float(source_x) if source_x is not None else None,
+        source=float(source) if source is not None else None,
         horizontal=resolve_horizontal(data, geometry),
         # _build_title (wrapper.py:1131) with agc=False.
         title=f"{name} [{axis.upper()}] {analysis}",

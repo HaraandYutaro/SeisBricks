@@ -89,6 +89,9 @@ class DispersionSeries:
         name: str = "",
         label: str = TARGET_LABEL,
         cache_size: int = CACHE_SIZE,
+        picking_diagnosis: Any = None,
+        rms_summary: Any = None,
+        theory_curves: Sequence[Any] | None = None,
     ) -> None:
         self.targets = np.asarray(targets, dtype=float)
         self.name = name
@@ -99,6 +102,9 @@ class DispersionSeries:
         self._picks = list(picks)
         self._qc = qc
         self._profile_fn = profile_fn
+        self._picking_diagnosis = picking_diagnosis
+        self._rms_summary = rms_summary
+        self._theory = list(theory_curves) if theory_curves is not None else None
         self._cache_size = max(1, int(cache_size))
         self._cache: OrderedDict[int, SectionFrame] = OrderedDict()
 
@@ -231,6 +237,66 @@ class DispersionSeries:
             np.asarray(c_max, dtype=float).ravel(),
         )
 
+    def high_c_points_at(self, index: int) -> tuple[np.ndarray, np.ndarray] | None:
+        """``index`` 番目の CMP の「高速度側の該当点」``(f, c)``。無ければ ``None``。
+
+        ``qc[index].metadata["high_c_hits"]`` を読む。走査は分散像から決まる
+        ので、:meth:`set_pick` の手動ピックでは変わらない。
+        """
+        if self._qc is None:
+            return None
+        metadata = getattr(self._qc[self.clamp(index)], "metadata", None)
+        hits = metadata.get("high_c_hits") if isinstance(metadata, dict) else None
+        if not isinstance(hits, dict) or "f" not in hits or "c" not in hits:
+            return None
+        return (
+            np.asarray(hits["f"], dtype=float).ravel(),
+            np.asarray(hits["c"], dtype=float).ravel(),
+        )
+
+    def theory_at(self, index: int) -> tuple[np.ndarray, np.ndarray, bool] | None:
+        """``index`` 番目の CMP の理論分散曲線 ``(f, c, converged)``。**f 昇順**。
+
+        逆解析モデル (Thomson–Haskell 法) から計算した曲線で、逆解析を
+        していない結果 (``method="wavelength"``) や読めない CMP では ``None``。
+        :meth:`set_pick` の手動ピックでは変わらない —— 次の ``Run`` までは
+        直近の逆解析のモデルの曲線である (断面と同じ)。
+        """
+        if self._theory is None:
+            return None
+        curve = self._theory[self.clamp(index)]
+        if not isinstance(curve, dict) or "f" not in curve or "c" not in curve:
+            return None
+        f = np.asarray(curve["f"], dtype=float).ravel()
+        c = np.asarray(curve["c"], dtype=float).ravel()
+        if f.size == 0 or f.shape != c.shape:
+            return None
+        order = np.argsort(f, kind="stable")
+        return f[order], c[order], bool(curve.get("converged", False))
+
+    def diagnosis_text(self) -> str:
+        """ピッキングの診断情報の ``message_ja``。無ければ空文字。"""
+        diagnosis = self._picking_diagnosis
+        if not isinstance(diagnosis, dict):
+            return ""
+        return str(diagnosis.get("message_ja") or "")
+
+    def rms_at(self, index: int) -> float | None:
+        """``index`` 番目の CMP に最も近い CMP の残差 RMS [m/s]。無ければ ``None``。"""
+        summary = self._rms_summary
+        if not isinstance(summary, dict):
+            return None
+        cmp_x = summary.get("cmp_x")
+        rms = summary.get("rms")
+        if cmp_x is None or rms is None:
+            return None
+        cmp_x = np.asarray(cmp_x, dtype=float).ravel()
+        rms = np.asarray(rms, dtype=float).ravel()
+        if cmp_x.size == 0 or cmp_x.shape != rms.shape:
+            return None
+        nearest = int(np.argmin(np.abs(cmp_x - self.value_at(index))))
+        return float(rms[nearest])
+
     # -- 1D プロファイル ---------------------------------------------------
     @property
     def has_profile_fn(self) -> bool:
@@ -362,6 +428,12 @@ def build_dispersion_series(
     if qc is not None and len(qc) != targets.size:
         qc = None
 
+    # 理論曲線も ``qc`` と同じく契約の外: 揃わなければ描かないだけ。
+    theory_raw = getattr(result, "theory_curves", None)
+    theory = list(theory_raw) if theory_raw is not None else None
+    if theory is not None and len(theory) != targets.size:
+        theory = None
+
     # 昇順の保証: mixin は昇順で返すが (``RayleighRunResult`` 契約)、
     # duck typing の相手に並び順を要求しない。並列配列も同じ順にする。
     order = np.argsort(targets, kind="stable")
@@ -372,6 +444,7 @@ def build_dispersion_series(
         f_meshes = [f_meshes[i] for i in order]
         c_meshes = [c_meshes[i] for i in order]
         qc = [qc[i] for i in order] if qc is not None else None
+        theory = [theory[i] for i in order] if theory is not None else None
 
     return DispersionSeries(
         targets=targets,
@@ -383,4 +456,7 @@ def build_dispersion_series(
         profile_fn=profile_fn,
         name=name,
         label=label,
+        picking_diagnosis=getattr(result, "picking_diagnosis", None),
+        rms_summary=getattr(result, "rms_summary", None),
+        theory_curves=theory,
     )

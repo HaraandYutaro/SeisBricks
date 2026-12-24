@@ -98,8 +98,8 @@ EMPTY_HINTS = OpUiHints()
 OP_UI_HINTS: dict[str, OpUiHints] = {
     "core_bridge.highpass": OpUiHints(
         advanced_fields=_FILTER_ADVANCED,
-        # fpass > fstop for a high-pass (testcodes/ex_traveltimetomo.py:
-        # highpass(AXIS, fpass=20, fstop=5)).
+        # fpass > fstop for a high-pass (ex_traveltimetomo.py of the amenomiya20260629 survey,
+        # traveltime_tomography: highpass(AXIS, fpass=20, fstop=5)).
         defaults={"fpass": 20, "fstop": 5},
         labels={
             "fpass": "通過域[Hz]",
@@ -269,7 +269,7 @@ OP_UI_HINTS: dict[str, OpUiHints] = {
     ),
     # UImodify_v5.pdf p.1: 「立ち上げ時に指定する引数は [解析最大深度(m)] のみ
     # にし、ほかはすべて advanced setting 行きにする」。
-    # 対応表は docs/ui/prompts/prompt20.md「参考: 引数の対応表」。
+    # 対応表は archive/finished_tasks/ui/prompts_claude/prompt20.md「参考: 引数の対応表」。
     "group.surface_wave_inversion": OpUiHints(
         advanced_fields=frozenset(
             {
@@ -282,6 +282,7 @@ OP_UI_HINTS: dict[str, OpUiHints] = {
                 "forward",
                 "engine",
                 "n_layers",
+                "basement_vs",
                 "love_n_layers",
                 "love_higher_mode_max",
                 "love_pso_n_runs",
@@ -301,6 +302,7 @@ OP_UI_HINTS: dict[str, OpUiHints] = {
             "forward": "順解析ソルバ",
             "engine": "逆解析エンジン",
             "n_layers": "層数",
+            "basement_vs": "基盤 Vs [m/s]（空欄＝自動で概算）",
             "love_n_layers": "層数 (Love)",
             "love_higher_mode_max": "高次モード上限 (Love)",
             "love_pso_n_runs": "PSO 試行回数 (Love)",
@@ -315,6 +317,7 @@ OP_UI_HINTS: dict[str, OpUiHints] = {
             "freq_max": (0.1, 10000.0),
             "depth_factor": (0.1, 10.0),
             "n_layers": (1, 100),
+            "basement_vs": (1.0, 10000.0),
             "love_n_layers": (1, 100),
             "love_higher_mode_max": (0, 10),
             "love_pso_n_runs": (1, 200),
@@ -330,6 +333,7 @@ OP_UI_HINTS: dict[str, OpUiHints] = {
             "freq_min",
             "freq_max",
             "depth_factor",
+            "basement_vs",
             "method",
             "forward",
             "engine",
@@ -350,7 +354,7 @@ OP_UI_HINTS: dict[str, OpUiHints] = {
         visible_when={
             "forward": ("method", ("haskell",)),
             "engine": ("method", ("haskell",)),
-            "n_layers": ("method", ("haskell",)),
+            "n_layers": ("method", ("haskell", "recommended")),
             "love_n_layers": ("axis", ("y",)),
             "love_higher_mode_max": ("axis", ("y",)),
             "love_pso_n_runs": ("axis", ("y",)),

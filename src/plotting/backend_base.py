@@ -7,6 +7,8 @@ from typing import Sequence, Tuple
 
 import numpy as np
 
+from ._compat import _renamed_kwarg
+
 
 class PlotterBase(ABC):
     def __init__(
@@ -51,23 +53,28 @@ class PlotterBase(ABC):
         # --- 空間軸 ---
         interval: float = 1.0,
         distance: np.ndarray | None = None,
-        source_x: float | None = None,
+        source: float | None = None,
         # --- 見た目 ---
         spacing: float = 0.8,
         fill: bool = True,
         save_name: str | None = None,
+        source_x: float | None = None,
         **kw,
     ) -> None:
         """
         地震波形プロット (Wiggle plot)
         data と t_sec はスライス済みのものを受け取るやつはし。
+
+        ``source`` は ``distance`` と同じ軸上の震源位置。``horizontal="x"`` の
+        ときは水平、``"s"`` のときは弧長。``source_x`` は旧名 (DeprecationWarning)。
         """
+        source = _renamed_kwarg(source, source_x, old="source_x", new="source")
         return self._seismogram_impl(
             data,
             t_sec=t_sec,
             interval=interval,
             distance=distance,
-            source_x=source_x,
+            source=source,
             spacing=spacing,
             fill=fill,
             save_name=save_name,
@@ -93,7 +100,7 @@ class PlotterBase(ABC):
         t_sec,
         interval,
         distance,
-        source_x,
+        source,
         spacing,
         fill,
         save_name,
@@ -246,6 +253,25 @@ class PlotterBase(ABC):
         save_name,
         **kw,
     ) -> None: ...
+
+    # ================= sh_avo_curve =================
+    @abstractmethod
+    def _sh_avo_curve_impl(
+        self,
+        theta,
+        r_hat,
+        side,
+        used,
+        fit_curve,
+        true_curve,
+        info,
+        *,
+        title,
+        theta_max,
+        save_name,
+        show,
+        **kw,
+    ): ...
 
     # ================= reflection_image =================
     # TODO: PlotlyPlotter は _reflection_image_impl を未実装。将来対応。

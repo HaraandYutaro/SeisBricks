@@ -2,7 +2,7 @@
 
 Historically this module also held one-off analysis and plotting helpers.
 Those were unreachable from the application and moved to
-``testcodes/legacy_utils.py``; a few that merely re-implemented NumPy/SciPy
+``legacy_utils.py`` of the private shared tools (``_shared/common_tools``); a few that merely re-implemented NumPy/SciPy
 primitives were dropped. See the distribution design report (§13.1).
 """
 

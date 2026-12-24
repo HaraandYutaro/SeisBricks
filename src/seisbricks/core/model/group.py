@@ -1,5 +1,5 @@
 """GroupLane / AnalysisBlock / Stage: the group-analysis half of the model
-(prompt6.md タスク1, docs/ui/images/model_class.svg).
+(prompt6.md タスク1, specs/ui/images/model_class.svg).
 
 ``Seismo_UI.pdf`` p.43-49 folds a set of data columns *and their whole
 chains* into one ``GroupLane`` column, and p.50-55 hangs multi-shot

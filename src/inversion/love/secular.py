@@ -49,7 +49,7 @@ References
   media." Bull. Seismol. Soc. Am., 43, 17-34.
 - Aki, K. & Richards, P. G. (2002). "Quantitative Seismology", 2nd ed.,
   University Science Books. §7.2.
-  [出典注意: 本教科書は library/refs に未収録 (refs は PDF 論文のみ)。
+  [出典注意: 本教科書は文献集（refs）に未収録 (refs は PDF 論文のみ)。
    本 secular 定式化は refs 収録の Haskell (1953) からも導出可能であり、
    出典確保まで式は変更しない (保留)。Plan.md P2-G 参照。]
 - Zhang, K. et al. (2023). DOI:10.1093/gji/ggac380. (Determinant misfit

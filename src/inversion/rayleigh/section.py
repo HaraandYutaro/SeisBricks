@@ -34,7 +34,7 @@ Step ?-3 の責務:
 
 出典に関する注意 (Plan.md P2-D / P2-G):
   - depth_fraction の係数 (0.5 = lambda/2, 0.33 = lambda/3) の原典 Rix & Leipski (1991)
-    / Tokimatsu (1995) は library/refs に未収録であり、Research.md でも「lambda/2」係数を
+    / Tokimatsu (1995) は文献集（refs）に未収録であり、Research.md でも「lambda/2」係数を
     本文確認できていない (Research.md 後続申し送り参照)。係数値は出典確保まで変更しない (保留)。
   - 関連して init_model.build_default_init_model は感度深度に lambda_max / 2.5
     (= lambda*0.4, Boiero 2010 の 1/2.5 で裏付け可) を用いる。本 builder の表示マスク

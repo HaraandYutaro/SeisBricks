@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from src.mixins.group.progress import ProgressCallback, notify
 from src.inversion.love.forward.thomson_haskell_love import ThomsonHaskellLoveSolver
 from src.inversion.love.init_model import build_default_love_init_model
 from src.inversion.love.secular import love_secular_value
@@ -263,9 +264,13 @@ class LoveInversion(PlotterWrapperMixin):
         higher_mode_max: int = 4,
         sensitivitycutoff: Optional[float] = None,
         maxdepthfactor: float = 2.5,
+        progress: Optional[ProgressCallback] = None,
         **engine_opts,
     ) -> Pseudo2DVsSection:
         """複数 CMP の Love-wave Vs 1D 逆解析を実行し、pseudo-2D section を返す。
+
+        ``progress(phase, done, total, **info)`` を呼ぶ（既定 ``None`` では呼ばない）。
+        phase は ``"inversion"`` で、CMP ごとのループ先頭に ``(i, K)``、ループ後に ``(K, K)``。
 
         各 CMP に対して ``love_vs_inversion_1d`` を呼び出し、
         ``Pseudo2DSectionBuilder`` で pseudo-2D section を組み立てる。
@@ -291,6 +296,7 @@ class LoveInversion(PlotterWrapperMixin):
 
         results: List[RayleighInversionResult] = []
         for i in range(K):
+            notify(progress, "inversion", i, K)
             r = self.love_vs_inversion_1d(
                 target=float(cmp_x[i]),
                 picked=picks[i],
@@ -302,6 +308,7 @@ class LoveInversion(PlotterWrapperMixin):
                 **engine_opts,
             )
             results.append(r)
+        notify(progress, "inversion", K, K)
 
         return Pseudo2DSectionBuilder.build(
             cmpx=cmp_x,

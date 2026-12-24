@@ -249,7 +249,7 @@ class LaneHeaderItem(GridItem):
     表示は無し」)。消えるのは*画面の* ``[i/n]`` だけで、:attr:`index` /
     :attr:`total` は属性として残っている —— ``Data index`` の行と
     ``lane_menu`` の削除確認文 (「どの列を消すのか」は名前だけでは
-    判らない) がそれを使い続ける。docs/ui/sensor_geometry_schema.md §5
+    判らない) がそれを使い続ける。specs/ui/sensor_geometry_schema.md §5
     はこの分担で書き直してある。
     """
 

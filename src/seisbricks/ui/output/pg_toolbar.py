@@ -12,10 +12,11 @@ in this strip (prompt5.md 前提コンテキスト: AdjustDialog は作らない
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import ClassVar
 
 import pyqtgraph as pg
-from pyqtgraph.exporters import CSVExporter, ImageExporter, SVGExporter
+from pyqtgraph.exporters import CSVExporter
 from PySide6.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
@@ -28,6 +29,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.seisbricks.app.figure_export import FigureSpec
+from src.seisbricks.ui.output import figure_capture, save_image_dialog
+from src.seisbricks.ui.output.figure_capture import CaptureSource
 from src.seisbricks.ui.output.wiggle_view import WiggleView
 
 _SPIN_RANGE = 1.0e9
@@ -81,6 +85,7 @@ class PgToolbar(QWidget):
         super().__init__(parent)
         self._view = view
         self._window = window
+        self._capture_source: Callable[[], CaptureSource | None] | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -230,28 +235,39 @@ class PgToolbar(QWidget):
         self.pyqtgraph_backend_button.setChecked(backend == "pyqtgraph")
         self.matplotlib_backend_button.setChecked(backend == "matplotlib")
 
-    # -- Save image (task 3: PNG / SVG) -----------------------------------
-    def prompt_save_image(self) -> None:
+    # -- Save image (PNG / SVG、「PDF でも出力」。plan52) ---------------------
+    def set_capture_source(self, fn: Callable[[], CaptureSource | None] | None) -> None:
+        """保存する絵の取り込み元を差し替える。
+
+        窓が別の絵 (スペクトル・matplotlib 表示) を出すとき、``_view`` のままでは
+        波形を写してしまうので、窓が「いま見えている絵」を返す関数を渡す。
+        """
+        self._capture_source = fn
+
+    def capture_spec(self) -> FigureSpec | None:
+        """いま見えている絵の保存用データ。保存する図が無ければ ``None``。"""
+        if self._capture_source is not None:
+            source = self._capture_source()
+        else:
+            source = CaptureSource(self._view.plot_item, base=self._view)
+        if source is None:
+            return None
+        if source.base is not None and getattr(source.base, "frame", None) is None:
+            return None
+        return figure_capture.capture(source)
+
+    def prompt_save_image(self, *, caption: str = "波形を画像として保存") -> None:
         """``Save image`` の押下処理そのもの (保存先を訊いて書き出す)。
 
         公開名なのは v6 p.2 の ``画像を保存`` (``PreviewToolbar``) が
         **同じ処理を呼ぶ**ためである (prompt25 タスク2:「重複実装せず、
-        ``PgToolbar`` の関数を呼ぶ」)。ファイル種別・既定の拡張子・失敗
-        時のダイアログが 2 か所に分かれると、必ず片方だけがずれる。
+        ``PgToolbar`` の関数を呼ぶ」)。``caption`` をキーワード専用にしてあるのは、
+        ``clicked(bool)`` が送る ``False`` が位置引数として入らないようにするため。
         """
-        path, chosen_filter = QFileDialog.getSaveFileName(
-            self, "波形を画像として保存", "", "PNG (*.png);;SVG (*.svg)"
-        )
-        if not path:
-            return
-        try:
-            self.save_image(path, svg="svg" in chosen_filter.lower() or path.lower().endswith(".svg"))
-        except Exception as error:  # noqa: BLE001 - surfaced to the user, not swallowed
-            QMessageBox.warning(self, "保存に失敗しました", str(error))
+        save_image_dialog.run_save(self, caption, self.capture_spec)
 
-    def save_image(self, path: str, *, svg: bool = False) -> None:
-        exporter = SVGExporter(self._view.plot_item) if svg else ImageExporter(self._view.plot_item)
-        exporter.export(path)
+    def save_image(self, path: str, *, svg: bool = False, also_pdf: bool = False) -> None:
+        save_image_dialog.save_spec_to(self.capture_spec(), path, svg=svg, also_pdf=also_pdf)
 
     # -- Save data (task 3: 曲線は CSVExporter) ----------------------------
     def _on_save_data(self) -> None:

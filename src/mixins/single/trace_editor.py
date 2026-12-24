@@ -19,6 +19,7 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
+from src.io.params import is_provided, resolve_source
 from src.utils import utils
 
 
@@ -53,12 +54,15 @@ class TraceEditor:
         ch_from:int -> 取り出すstart ch
         ch_to:int -> end ch
 
-        :return: _ax, _analysis, distance, Num_sensor, sensor1_x
+        :return: _ax, _analysis, distance, Num_sensor, sensor1
         _ax: array(int32) axis data
         _analysis: str analysis message
         distance: array(float32) x placements array of each sensors [m]
         Num_sensor: int32, number of sensors
-        sensor1_x: float32, 1st sensor [m]
+        sensor1: float32, 切り出した範囲の先頭 ch の弧長座標 [m]
+
+        ``sensor1`` は ``min(distance)`` ではなく **先頭要素**である。
+        ``_pickup`` は範囲切り出しであり、順序は呼び出し側が保証する。
         """
         _ax, _analysis = self.getax_analysis(axis)
         chs = np.arange(ch_form, ch_to + 1)  # chsは1-indexed
@@ -66,9 +70,9 @@ class TraceEditor:
         distance = self.distance[idx]  # 高度インデックスでそのまま抽出
         new_ax = axis[idx]  # axis == _ax と同じ扱い
         Num_sensor = len(chs)
-        sensor1_x = self.distance[chs[0]]
+        sensor1 = self.distance[chs[0]]
         _analysis += f"_pickup(ch{ch_form}-{ch_to})"
-        return _ax, _analysis, distance, Num_sensor, sensor1_x
+        return _ax, _analysis, distance, Num_sensor, sensor1
 
     def _present_axes(self):
         """
@@ -175,6 +179,11 @@ class TraceEditor:
             self.z_distance = np.delete(self.z_distance, chs, axis=0)
         if _has_valid_axis(getattr(self, "distance", None)):
             self.Num_sensor = len(self.distance)
+            # ch を抜いたら第 1 センサーも変わる。放っておくと sensor1 が
+            # 陳腐化する (バグ B4)。全 ch 除去で distance が空になったときは
+            # 第 1 センサーが存在しないので、そのまま触らない。
+            if np.size(self.distance):
+                self.sensor1 = float(np.min(self.distance))
         else:
             self.Num_sensor = getattr(self, target_axes[0]).shape[0]
 
@@ -182,7 +191,7 @@ class TraceEditor:
         """
         震源近傍オフセットのチャンネルを **全軸 (x, y, z) から** 除去する。
 
-        ``abs(self.distance[i] - self.source_x) < offset`` を満たす i 番目の ch を
+        ``abs(self.distance[i] - self.source) < offset`` を満たす i 番目の ch を
         集めて :meth:`remove` に渡すだけの薄いラッパである。``remove()`` が軸を
         選ばない (全軸一括除去) ため、本メソッドにも ``axis`` 引数は無い。
 
@@ -191,21 +200,22 @@ class TraceEditor:
                          境界は狭義不等号なので、ちょうど offset の ch は残る。
 
         除去対象が 0 本のときは何もせずに返す (``remove()`` の空リスト通過と
-        同じ寛容な挙動)。self.distance / self.source_x が無い場合は ValueError。
+        同じ寛容な挙動)。self.distance / self.source が無い場合は ValueError。
         """
         if not _has_valid_axis(getattr(self, "distance", None)):
             raise ValueError(
                 "self.distance が未定義のため mute_near_offset() を適用できません。"
             )
-        source_x = getattr(self, "source_x", None)
-        if source_x is None:
+        if not (is_provided(self, "source") or is_provided(self, "source_x")):
             raise ValueError(
-                "self.source_x が未定義のため mute_near_offset() を適用できません。"
+                "self.source も self.source_x も未定義のため "
+                "mute_near_offset() を適用できません。"
             )
+        source = resolve_source(self)
 
         distance = np.asarray(self.distance, dtype=float).reshape(-1)
         remove_chs = np.flatnonzero(
-            np.abs(distance - float(source_x)) < float(offset)
+            np.abs(distance - float(source)) < float(offset)
         ).tolist()
 
         if not remove_chs:
@@ -243,6 +253,10 @@ class TraceEditor:
         if hasattr(self, "z_distance") and self.z_distance is not None:
             self.z_distance = self.z_distance[sorted_indices]
         self.distance = self.distance[sorted_indices]
+        # 並べ替えで第 1 センサーが変わる。放っておくと sensor1 が陳腐化する
+        # (バグ B4)。
+        if np.size(self.distance):
+            self.sensor1 = float(np.min(self.distance))
 
     def save(self, dir, savename, *, strict: bool = False):
         """
@@ -277,7 +291,7 @@ class TraceEditor:
         """
         # 属性を辞書として収集
         # npz として保存できる型のみを対象とする。None / bool / 数値スカラー
-        # (fs, Num_sensor, source_x, metadata_source, metadata_is_fallback 等) も
+        # (fs, Num_sensor, source, metadata_source, metadata_is_fallback 等) も
         # 含める。np.savez_compressed は内部で np.asanyarray を呼ぶため、これらは
         # 0次元配列として保存され、allow_pickle=True で読み戻せる。
         saveable = (
@@ -429,14 +443,16 @@ class TraceEditor:
         センサーの位置 R:     o   o   o   o   o   o   o   o   o   o   o   o   o   o   o   o   o   o
         起振震源の位置 S:                         ☆
 
-        source_x = 6.0 [m] #起振点のx位置
+        source = 6.0 [m] #起振点の測線沿い位置
         distance = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0] #各センサーの位置を示したアレイ
-        -> source_ch = [5] (=np.min(np.abs(distance - source_x)))
+        -> source_ch = [5] (=np.min(np.abs(distance - source)))
 
         ***TODO:リスト型からarray型に変換して返す様にしたい(20241027)
                 -> get_source_ch() を使っているところを今後修正したい
         """
-        nearest_index = np.argmin(np.abs(np.array(self.distance) - self.source_x))
+        nearest_index = np.argmin(
+            np.abs(np.array(self.distance) - resolve_source(self))
+        )
         return nearest_index
 
     def _wavelet(self, axis, n, window, show, ch=99):
@@ -551,24 +567,23 @@ class TraceEditor:
 
     def _freqdeconv(self, axis, wavelet, key="conj", ramda=1e-8, window="hanning"):
         _ax, _analysis = self.getax_analysis(axis)
-        if wavelet.shape[0] != 1:
-            side = (wavelet.shape[0] - 1) // 2  # 499
+        w2 = np.asarray(wavelet)
+        if w2.ndim == 2 and w2.shape[0] == 1:  # wavelet shape = (1,M)
+            w1 = w2[0].flatten()
         else:
-            side = (wavelet.shape[1] - 1) // 2  # 499
+            w1 = w2.flatten()
+        L = w1.shape[0]
+        assert L % 2 == 1, f"wavelet length must be odd, got {L}"
+        side = (L - 1) // 2
         N = _ax.shape[1]
+        assert N > L, f"trace length {N} must exceed wavelet length {L}"
         w_respond = np.zeros(N)
-        for j in range(side):  # 0,1,2,3,...498
-            if wavelet.shape[0] != 1:
-                w_respond[j] = wavelet[side - j]
-                w_respond[N - side + 1 :] = wavelet[1:side][::1]
-            else:
-                w_respond[j] = wavelet[:, j + side]
-                w_respond[N - side + 1 :] = wavelet[0, 1:side][::1]
+        w_respond[0] = w1[side]
+        w_respond[1 : side + 1] = w1[side + 1 :]
+        w_respond[N - side :] = w1[:side]
 
         ## deconvolution in freq domain
         hF = np.fft.fft(w_respond)
-        w_respond[0] *= 0
-        w_respond[-1] *= 0
 
         for i in range(len(_ax)):
             nF = np.fft.fft(_ax[i])
@@ -577,10 +592,14 @@ class TraceEditor:
                 ifft_sig = np.fft.ifft(fnF)
                 ninv = np.real(ifft_sig)
             elif key == "scipy":
-                # use scipy signal deconvolve
-                import scipy.signal
-
-                ninv, _ = scipy.signal.deconvolve(nF, hF)
+                # use scipy signal deconvolve in time domain
+                ninv_full, _ = signal.deconvolve(
+                    np.asarray(_ax[i], dtype=float), w1.astype(float)
+                )
+                ninv = np.zeros(N)
+                take = min(N, ninv_full.shape[0] - side)
+                if take > 0:
+                    ninv[:take] = np.real(ninv_full[side : side + take])
             else:
                 fnF = nF / (hF + ramda)  # ramdaは０で割り算するのを防ぐ微小な浮動点少数
                 ifft_sig = np.fft.ifft(fnF)
@@ -1116,7 +1135,7 @@ class TraceEditor:
         _ax, _analysis = self.getax_analysis(axis)
 
         for i in range(self.distance.shape[0]):
-            d = self.source_x - (self.distance[i])  # 距離
+            d = self.source - (self.distance[i])  # 距離
             step = (
                 self.fs * np.abs(d) / velocity + offset
             )  # 伝播時間[s]をサンプル数に変換
@@ -1146,7 +1165,7 @@ class TraceEditor:
         n = _ax.shape[1]
 
         for i in range(self.distance.shape[0]):
-            d = self.source_x - (self.distance[i])  # 距離
+            d = self.source - (self.distance[i])  # 距離
             step = (
                 self.fs * np.abs(d) / velocity + offset
             )  # 伝播時間[s]をサンプル数に変換
@@ -1453,33 +1472,178 @@ class TraceEditor:
         _analysis += f"_deconv_pred(n={n}, alpha={alpha})"
         self.putax_analysis(axis, ret, _analysis)
 
-    def WT(self, axis, mother="", dir=None, save=False, show=False):
+    def wavelet_transform(
+        self,
+        axis,
+        freq=[5, 100],
+        mother="morlet",
+        omega0=6.0,
+        voices_per_octave=12,
+        ch=0,
+        show=True,
+        save_name: str | None = None,
+        **kw,
+    ):
         """
-        ウェーブレット変換
-        axis: 'x', 'y', 'z'
-        mother: str -> 'Morlet'
-                define orthogonal wavelet,
-        """
-        _ax, _analysis = self.getax_analysis(axis)
-        fs = self.fs
-        N = _ax.shape[1]
-        # 母波形の定義
-        if mother == "Morlet":
-            # Morlet wavelet
-            wavelet = np.zeros((N, N))
-            for i in range(N):
-                for j in range(N):
-                    wavelet[i, j] = np.exp(2j * np.pi * (i - j) / N) * np.exp(
-                        -((i - j) ** 2) / (2 * (0.5 * N) ** 2)
-                    )
-            wavelet /= np.max(np.abs(wavelet))
+        連続ウェーブレット変換 (CWT, Morlet) による時間-周波数解析。
 
-    def _WT_motherwavelett(self, t, typ):
-        if typ == "original":
-            """ 定義されたマザーウェーブレット φ(t) """
-            if 0 <= t < 0.5:
-                return 1
-            elif 0.5 <= t < 1:
-                return -1
-            else:
-                return 0
+        計算は Torrence & Compo (1998) の FFT 畳み込み方式で行う。
+        係数は入力トレースと形状が異なるため ``putax_analysis`` へは
+        格納せず、戻り値で返す。端部は cone of influence の影響を
+        受けるため、端付近の係数の解釈には注意すること。
+        NaN を含むトレースでは係数全体が NaN になり得る。
+
+        Parameters
+        ----------
+        axis : str
+            解析軸 ('x', 'y', 'z')。
+        freq : list of float
+            周波数帯 [fmin, fmax] [Hz]。fmax は Nyquist 未満へ
+            クリップされる (警告あり)。
+        mother : str
+            母ウェーブレット。現在は 'morlet' のみ対応。
+        omega0 : float
+            Morlet の無次元周波数。許容条件のため既定は 6。
+        voices_per_octave : int
+            1オクターブあたりのスケール数。
+        ch : int
+            表示対象トレース (0始まり)。係数は全 ch 分を返す。
+        show : bool
+            True でスカログラムを表示する (fk と同じ既定)。
+        save_name : str | None
+            保存先パス。None / '' のとき保存しない。
+
+        Returns
+        -------
+        coef : np.ndarray, complex128, shape (N_ch, N_scales, N)
+        freqs : np.ndarray, shape (N_scales,), 周波数 [Hz] (降順)
+        times : np.ndarray, shape (N,), 時刻 [s]
+        analysis : str, 解析履歴文字列
+        """
+        coef, freqs, times, analysis = self._wavelet_transform_core(
+            axis,
+            freq=freq,
+            mother=mother,
+            omega0=omega0,
+            voices_per_octave=voices_per_octave,
+        )
+        if show or save_name:
+            self._wavelet_transform_image(
+                coef,
+                freqs,
+                times,
+                analysis,
+                ch=ch,
+                show=show,
+                save_name=save_name,
+                **kw,
+            )
+        return coef, freqs, times, analysis
+
+    def _wavelet_transform_core(
+        self,
+        axis,
+        freq=[5, 100],
+        mother="morlet",
+        omega0=6.0,
+        voices_per_octave=12,
+    ):
+        """
+        wavelet_transform() の純粋計算部 (描画なし)。
+
+        Returns
+        -------
+        coef     : np.ndarray, CWT 係数 (チャンネル x 周波数 x 時刻), 複素数
+        freqs    : np.ndarray, 周波数 [Hz] (降順)
+        times    : np.ndarray, 時刻 [s]
+        analysis : str, 解析履歴文字列
+        """
+        if mother != "morlet":
+            raise ValueError(
+                f"mother は 'morlet' のみ対応しています (got {mother!r})。"
+            )
+        if omega0 <= 0:
+            raise ValueError("omega0 は正の値にしてください。")
+        if voices_per_octave <= 0:
+            raise ValueError("voices_per_octave は正の値にしてください。")
+        freq = np.asarray(freq, dtype=float)
+        if freq.shape != (2,) or freq[0] <= 0 or freq[1] <= freq[0]:
+            raise ValueError(
+                "freq は [fmin, fmax] (0 < fmin < fmax) で指定してください。"
+            )
+
+        _ax, _analysis = self.getax_analysis(axis)
+        _ax = np.asarray(_ax, dtype=float)
+        if _ax.ndim == 1:
+            _ax = _ax[None, :]
+        n_ch, n = _ax.shape
+        fs = float(self.fs)
+        nyquist = fs / 2
+        fmin, fmax = float(freq[0]), float(freq[1])
+        if fmin >= nyquist:
+            raise ValueError(
+                f"freq の下限 {fmin} Hz が Nyquist {nyquist} Hz 以上です。"
+            )
+        if fmax >= nyquist:
+            warnings.warn(
+                f"freq の上限 {fmax} Hz を Nyquist {nyquist} Hz 未満へクリップします。"
+            )
+            fmax = np.nextafter(nyquist, 0.0)
+
+        # 周波数系列 (対数等間隔、降順)。TC1998 の s_j = s0 * 2^(j*dj) と等価。
+        n_steps = int(np.floor(np.log2(fmax / fmin) * voices_per_octave))
+        freqs = fmax * 2.0 ** (-np.arange(n_steps + 1) / voices_per_octave)
+        freqs = freqs[freqs >= fmin]
+        if freqs.size == 0:
+            raise ValueError("指定した周波数帯にスケールが生成されません。")
+
+        # スケール [s] への換算
+        # (TC1998 Table 1: lambda = 4*pi*s/(omega0+sqrt(2+omega0^2)))
+        dt = 1.0 / fs
+        scales = (omega0 + np.sqrt(2.0 + omega0**2)) / (4.0 * np.pi * freqs)
+
+        n_pad = next_fast_len(n)
+        omega = 2.0 * np.pi * np.fft.fftfreq(n_pad, d=dt)  # 角周波数 [rad/s]
+        positive = omega > 0
+
+        coef = np.zeros((n_ch, freqs.size, n), dtype=np.complex128)
+        for i in range(n_ch):
+            x = _ax[i] - np.mean(_ax[i])
+            x_ft = np.fft.fft(x, n=n_pad)
+            for j, s in enumerate(scales):
+                # TC1998 式(4)(6): 単位エネルギー正規化した Morlet の Fourier 変換。
+                # psi_hat は正周波数で実数となるため複素共役は結果に影響しない。
+                psi_hat = (
+                    np.sqrt(2.0 * np.pi * s / dt)
+                    * np.pi ** (-0.25)
+                    * np.exp(-((s * omega - omega0) ** 2) / 2.0)
+                    * positive
+                )
+                coef[i, j] = np.fft.ifft(x_ft * psi_hat)[:n]
+
+        times = np.arange(n) / fs
+        _analysis += (
+            f"_wavelet_transform({mother}, {fmin:g}-{fmax:g}Hz, w0={omega0:g})"
+        )
+        return coef, freqs, times, _analysis
+
+    def _wavelet_transform_image(
+        self, coef, freqs, times, analysis, ch=0, show=True, save_name=None, **kw
+    ):
+        """スカログラムの描画・保存 (ch 番目トレースの |coef|)。"""
+        if not 0 <= ch < coef.shape[0]:
+            raise ValueError(f"ch は 0..{coef.shape[0] - 1} で指定してください。")
+        fig, ax = plt.subplots(figsize=kw.pop("figsize", (10, 5)))
+        mesh = ax.pcolormesh(
+            times, freqs, np.abs(coef[ch]), shading="auto", **kw
+        )
+        ax.set_xlabel("time [s]")
+        ax.set_ylabel("frequency [Hz]")
+        ax.set_title(analysis)
+        fig.colorbar(mesh, ax=ax, label="|coef|")
+        fig.tight_layout()
+        if save_name:
+            fig.savefig(save_name)
+        if show:
+            plt.show()
+        plt.close(fig)

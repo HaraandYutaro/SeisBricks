@@ -1,4 +1,4 @@
-"""SensorGeometry: typed view of docs/ui/sensor_geometry_schema.md §2.
+"""SensorGeometry: typed view of specs/ui/sensor_geometry_schema.md §2.
 
 This module owns the type definition, validation, and JSON round-trip of
 ``SensorGeometry`` only. Constructing one from existing sources (JSON sidecar

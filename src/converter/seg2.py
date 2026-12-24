@@ -39,17 +39,24 @@ if __name__ == "__main__":
     """
     ###fig title と　savenameは別にする
 
+    # 使い方: python -m src.converter.seg2 <調査フォルダ>
+    # 調査フォルダの下に dats/・datasheet/datasheet_amenomiya.xlsx があり、
+    # npzs/ に書き出す (雨宮 2026-06-29 の実データの並び)。
+    if len(sys.argv) != 2:
+        sys.exit("usage: python -m src.converter.seg2 <survey_dir>")
+    survey_dir = os.path.join(sys.argv[1], "")
+
     print("start")
     # DATfileのリストを作成
-    DAT_dir = "testcodes/data/amenomiya20260629/dats/"
+    DAT_dir = survey_dir + "dats/"
     sg2_list = glob.glob(DAT_dir + "*.DAT")
-    dir_npz = "testcodes/data/amenomiya20260629/npzs/"
+    dir_npz = survey_dir + "npzs/"
     if not os.path.exists(dir_npz):
         os.makedirs(dir_npz)
 
     ##excelfileから値を取得する
     xlfile = xl.load_workbook(
-        "testcodes/data/amenomiya20260629/datasheet/datasheet_amenomiya.xlsx"
+        survey_dir + "datasheet/datasheet_amenomiya.xlsx"
     )
     st1 = xlfile["Sheet1"]
     # データの取得___type:str
@@ -65,11 +72,9 @@ if __name__ == "__main__":
         datanum = st1.cell(row, 1).value  # 番号
         shot = st1.cell(row, 2).value  # 起振方法
         condition = st1.cell(row, 3).value  # 側線条件
-        excdistance = st1.cell(
-            row, 4
-        ).value  # 受信点とセンサー1との距離(センサーが並ぶ方向が正)
-        source_x = float(st1.cell(row, 5).value)  # 起振点位置x
-        sensor1_x = float(st1.cell(row, 6).value)  # x(sensor1)
+        # 起振位置x は測線沿い弧長 (正規語彙の source。Q7, 2026-10-17)
+        source = float(st1.cell(row, 5).value)  # 起振点位置x
+        sensor1 = float(st1.cell(row, 6).value)  # x(sensor1)
         interval = float(st1.cell(row, 7).value)  # 間隔
         Num_sensor = int(st1.cell(row, 8).value)  # x(sensor24)
 
@@ -83,16 +88,23 @@ if __name__ == "__main__":
         y_reverse = st1.cell(row, 13).value
         z_reverse = st1.cell(row, 14).value
 
-        distance = np.ones(Num_sensor, dtype=np.float64) * 99
+        distance = np.empty(Num_sensor, dtype=np.float64)
+        skip_row = False
         for k in range(Num_sensor):
-            d_k = np.float64(st1.cell(row, 15 + k).value)
-
-            if np.isnan(d_k):
-                # 何も書かれていないとき->  intervalとsensor1_xから距離を算出
-                distance[k] = sensor1_x + interval * k
+            raw = st1.cell(row, 15 + k).value
+            if raw is None or (isinstance(raw, float) and np.isnan(raw)):
+                # 空セル -> interval と sensor1 から導出する (00_vocabulary.md §2 規則 3)
+                distance[k] = sensor1 + interval * k
             else:
                 # 特殊条件としてchxの距離が入力されている->そのchの位置を書き換える
-                distance[k] = d_k
+                try:
+                    distance[k] = np.float64(raw)
+                except (TypeError, ValueError):
+                    print(f"{datanum}: ch{k + 1} の距離セルが変換できない値 ({raw!r}) のため、この行をスキップします")
+                    skip_row = True
+                    break
+        if skip_row:
+            continue
 
         # データを選択
         name = "GEO_" + str(datanum)
@@ -139,9 +151,8 @@ if __name__ == "__main__":
             fs=fs,
             shot=shot,
             condition=condition,
-            excdistance=excdistance,
-            source_x=source_x,
-            sensor1_x=sensor1_x,
+            source=source,
+            sensor1=sensor1,
             interval=interval,
             Num_sensor=Num_sensor,
             distance=distance,

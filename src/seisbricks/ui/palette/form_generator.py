@@ -339,6 +339,17 @@ class ParamForm(QWidget):
             spin.setDecimals(4)
             spin.setSingleStep(1.0)
             spin.valueChanged.connect(self.valueChanged)
+            if (
+                base is float
+                and field_info.default is None
+                and _is_union(annotation)
+                and type(None) in get_args(annotation)
+            ):
+                # 既定が None の ``Optional[float]``: 最小値を「空欄」として
+                # 扱い、``None`` と相互変換する (``basement_vs`` など)。
+                spin.setRange(0.0, float(high))
+                spin.setSpecialValueText("（自動）")
+                return spin, "optfloat"
             # int | float: keep an integral value integral so the existing
             # history-string format ("_Hp(p200-s800Hz)") does not become
             # "p200.0" (adapters/core_bridge.py::_FilterParams).
@@ -360,6 +371,9 @@ class ParamForm(QWidget):
             return editor.value()
         if kind == "float":
             return float(editor.value())
+        if kind == "optfloat":
+            value = float(editor.value())
+            return value if value > 0.0 else None
         if kind == "number":
             value = editor.value()
             return int(value) if float(value).is_integer() else float(value)
@@ -379,7 +393,7 @@ class ParamForm(QWidget):
                 editor.setChecked(bool(value))
             elif kind == "int":
                 editor.setValue(int(value or 0))
-            elif kind in ("float", "number"):
+            elif kind in ("float", "number", "optfloat"):
                 editor.setValue(float(value or 0.0))
             elif kind.startswith("list:"):
                 items = value or []

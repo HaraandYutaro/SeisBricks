@@ -99,6 +99,39 @@ DATAS = [
     *collect_data_files("pyqtgraph", includes=["colors/maps/*", "icons/**/*"]),
 ]
 
+# -- public documents bundled with the app (clean_and_restructure prompt9) ----
+# Free build: only the free user guide and the figures/supplements it uses.
+# Private (Pro) build: whatever edition_datas.txt lists (the pro guide and the
+# figures/supplements it uses; never the free guide). The edition is told apart
+# the same way as for EXCLUDES above: edition_datas.txt exists only in the
+# private tree, so the free tree never spells the pro paths out.
+_FREE_DOC_PATTERNS = [
+    "docs/user-guide-free.md",
+    "docs/figures/free/**/*",
+    "docs/supplements/free/**/*",
+]
+_EDITION_DATAS = SPEC_DIR / "edition_datas.txt"
+
+
+def _doc_datas(patterns):
+    """(source, dest dir) pairs for files matching repo-relative glob patterns."""
+    out = []
+    for pattern in patterns:
+        for path in sorted(REPO_ROOT.glob(pattern)):
+            if path.is_file() and path.name != ".gitkeep":
+                out.append((str(path), str(path.parent.relative_to(REPO_ROOT).as_posix())))
+    return out
+
+
+if _EDITION_DATAS.is_file():
+    DOC_DATAS = _doc_datas([
+        line.strip() for line in _EDITION_DATAS.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ])
+else:
+    DOC_DATAS = _doc_datas(_FREE_DOC_PATTERNS)
+DATAS += DOC_DATAS
+
 PATHEX = [str(PACKAGING_DIR), str(REPO_ROOT)]
 
 # Qt payload the app never loads: no QTranslator is installed (K9) and QML is

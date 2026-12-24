@@ -53,6 +53,7 @@ from src.seisbricks.app.commands import (
     resolve_path,
 )
 from src.seisbricks.app.document import Document
+from src.seisbricks.app.geometry_frame import build_geometry_frame
 from src.seisbricks.app.op_catalog import build_default_registry
 from src.seisbricks.app.output_preview import PreviewState
 from src.seisbricks.app.plot_settings import PlotSettings
@@ -900,6 +901,10 @@ class StudioController(QObject):
         # 窓には結果ではなくデータ 1 つだけを渡す, 確認事項(2))。
         if hasattr(handle, "set_spectrum_source"):
             handle.set_spectrum_source(data)
+        # ジオメトリ (prompt51) もチェーン出力から作る。lane.data へは落とさない
+        # (未実行時に GUI スレッドで npz を読むことになる。実行完了で _publish が届ける)。
+        if hasattr(handle, "set_geometry_frame"):
+            handle.set_geometry_frame(build_geometry_frame(data))
         # 合成データ (``SyntheticShot``) には ``save()`` が無い。押せる
         # ように見せてから失敗させず、最初から disabled にする
         # (prompt25 確認事項(3))。

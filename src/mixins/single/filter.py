@@ -4,6 +4,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 from scipy import signal
 
+from src.io.params import resolve_source
+
 
 class Filter:
     """
@@ -473,7 +475,7 @@ class Filter:
         ax_left_filtered = np.fft.ifft2(spec_left_filtered).real
         ax_right_filtered = np.fft.ifft2(spec_right_filtered).real
 
-        rel_dist = self.distance - self.source_x
+        rel_dist = self.distance - resolve_source(self)
         source_idx = int(np.argmin(np.abs(rel_dist)))
 
         if v_range is None:
@@ -561,7 +563,7 @@ class Filter:
                 )  # 起振点の前のchを除去
                 self.Num_sensor = _ax.shape[0]  # チャンネル数を更新
 
-        mask_plus = (self.distance - self.source_x) >= 0  # True ↔︎ 起振点よりプラス側
+        mask_plus = (self.distance - resolve_source(self)) >= 0  # True ↔︎ 起振点よりプラス側
         # 反転マスクは ~ を付ける
         _ax_plus = _ax[mask_plus]  # = _ax[mask_plus, :]
         _ax_minus = _ax[~mask_plus]  # = _ax[~mask_plus, :]
@@ -605,9 +607,9 @@ class Filter:
                 else np.vstack((new_ax, _ax[self.get_source_ch()]))
             )
             self.distance = (
-                np.insert(self.distance, source_ch, self.source_x)
+                np.insert(self.distance, source_ch, resolve_source(self))
                 if source_ch < self.distance.shape[0]
-                else np.concatenate([self.distance, [self.source_x]])
+                else np.concatenate([self.distance, [resolve_source(self)]])
             )  # 起振点のchを復元
             self.Num_sensor = new_ax.shape[0]  # チャンネル数を更新
             if source_ch > 0:
@@ -621,7 +623,7 @@ class Filter:
                         self.distance, source_ch - 1, self.distance[source_ch - 1]
                     )
                     if source_ch < self.distance.shape[0]
-                    else np.concatenate([self.distance, [self.source_x]])
+                    else np.concatenate([self.distance, [resolve_source(self)]])
                 )
                 self.Num_sensor = new_ax.shape[0]  # チャンネル数を更新
 
@@ -817,7 +819,7 @@ class Filter:
         # 位相速度の導出 #
         #################
         distance_from_source = np.abs(
-            (self.distance - np.ones_like(self.distance) * self.source_x)
+            (self.distance - np.ones_like(self.distance) * resolve_source(self))
         )
         d_maxdiff = np.max(distance_from_source) - np.min(distance_from_source)
         f_mesh, c_mesh = np.arange(fmin, fmax, df), np.arange(cmin, cmax, dc)

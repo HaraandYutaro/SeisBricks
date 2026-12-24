@@ -38,11 +38,14 @@ def build_lane_menu(
     index: int,
     total: int,
     selected_lane_count: int = 0,
+    remove_count: int = 1,
 ) -> tuple[QMenu, object, object]:
     """The data column menu (p.4), plus its two actions.
 
     ``setStatusTip`` echoes the column's ``名前 [i/n]`` label so the status
-    bar confirms which column is about to go before the click lands.
+    bar confirms which column is about to go before the click lands. When
+    ``削除`` acts on a multi-column selection (``remove_count`` > 1) the tip
+    says how many columns go instead.
 
     ``グループ化`` is disabled below two selected columns rather than hidden:
     a hidden command teaches nothing, and the status tip is where the user
@@ -52,7 +55,9 @@ def build_lane_menu(
     menu = QMenu(parent)
     remove_action = menu.addAction(REMOVE_LANE)
     remove_action.setStatusTip(
-        f"{lane_name} [{index}/{total}] をパレットから削除します。"
+        f"選択中の {remove_count} 列をパレットから削除します。"
+        if remove_count > 1
+        else f"{lane_name} [{index}/{total}] をパレットから削除します。"
     )
 
     group_action = menu.addAction(MAKE_GROUP)

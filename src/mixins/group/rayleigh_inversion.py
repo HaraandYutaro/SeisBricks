@@ -34,6 +34,16 @@ CMP-CC 統合スライスでの追加 (逆解析の数式は不変。入力 gath
   - QC / Nyquist 帯の dx・N は選択した gather の幾何から取る
     (CMP-CC は full offset 間隔、CMP は half-offset 由来の従来値)。
 
+推奨手順 (レポート p83) を既定にしたスライスでの追加
+(archive/finished_tasks/rayleigh_recommended_picking/ prompt5):
+  - picking_mode の既定を "recommended" にし、"ridge" / "ridge_cmp" を追加。
+    新しい 3 値は _collect_picks_recommended (走査 → 型の判定 → P-C / P-E) を通る。
+    "auto" / "manual" は _collect_picks_with_qc のままで、"auto" は従来と bit-for-bit。
+  - mode の既定を "auto" にし、"lci_damped" (DampedLCIEngine) を追加。
+    "auto" は判定の型に応じて減衰 LCI か independent に解決する。
+  - I-A (波長-深度変換断面)・残差 RMS・診断情報を常に返し、picks_override で
+    手動ピックの差し替えを受ける。
+
 inversion core (model / forward / misfit / engine / init_model) は
 本ファイルから一切編集していない。本ファイルはあくまで wiring layer。
 
@@ -62,13 +72,31 @@ from src.inversion.rayleigh.model import (
     RayleighInversionResult,
 )
 from src.inversion.rayleigh.model import LCIProfileResult, Pseudo2DVsSection
+from src.inversion.rayleigh.lateral_diagnosis import (
+    CLASS_FULL_LINE,
+    CLASS_LOCALIZED,
+    CLASS_NONE,
+    CLASS_UNKNOWN,
+    LAMBDA_H_RATIO_BY_CLASS,
+    classify_lateral_heterogeneity,
+    estimate_basement_vs,
+    scan_high_velocity_argmax,
+)
+from src.inversion.rayleigh.picking_fk import fixed_k_ridge
 from src.inversion.rayleigh.picking_qc import (
     DispersionPickQCResult,
     nyquist_band_limits,
     quality_control_dispersion_pick,
 )
+from src.inversion.rayleigh.picking_ridge import (
+    RidgeBranch,
+    energetic_band,
+    enforce_cmp_consistency,
+    track_fundamental,
+)
 from src.inversion.rayleigh.section import Pseudo2DSectionBuilder
 from src.plotters.manual_pick_plotter import piecewise_linear_extrapolate
+from src.mixins.group.progress import ProgressCallback, notify
 from src.plotting.wrapper import PlotterWrapperMixin
 
 
@@ -146,6 +174,18 @@ def _lazy_lci_engine_cls():
     return LCIEngine
 
 
+def _lazy_lci_damped_engine_cls():
+    """DampedLCIEngine を遅延 import で返す (LCIEngine と同じ理由)。
+
+    研究側 ``research_rayleigh2d`` の減衰 LCI の 1 対 1 の写し
+    (``src/inversion/rayleigh/engine/lci_damped.py``)。旧 ``LCIEngine`` は
+    減衰なしで早期停止する欠陥があるため、``mode="auto"`` / ``"lci_damped"``
+    はこちらを使う。
+    """
+    from src.inversion.rayleigh.engine.lci_damped import DampedLCIEngine
+    return DampedLCIEngine
+
+
 def _lazy_grid_search_engine_cls():
     """GridSearchEngine を遅延 import で返す。
 
@@ -174,6 +214,7 @@ def _lazy_niching_pso_engine_cls():
 _ENGINE_REGISTRY = {
     "damped_lsq": DampedLeastSquaresEngine,
     "lci": _lazy_lci_engine_cls,  # callable (lazy)
+    "lci_damped": _lazy_lci_damped_engine_cls,  # callable (lazy)
     "niching_pso": _lazy_niching_pso_engine_cls,  # callable (lazy)
     "grid_search": _lazy_grid_search_engine_cls,  # callable (lazy)
 }
@@ -184,9 +225,68 @@ _ENGINE_REGISTRY = {
 _ENGINE_OPT_KEYS = {
     "damped_lsq": ("max_iter", "rms_tol", "lambda0"),
     "lci": ("max_iter", "rms_tol"),
+    "lci_damped": ("max_iter", "rms_tol", "alpha_v", "lambda_h_ratio"),
     "niching_pso": ("max_iter",),
     "grid_search": (),
 }
+
+#: rayleigh_inversion の picking_mode の値 (D-2)。
+#: "recommended" (既定) は型の判定に応じて "ridge" / "ridge_cmp" を選ぶ。
+_PICKING_MODES = ("recommended", "ridge", "ridge_cmp", "auto", "manual")
+
+#: rayleigh_inversion の ridge_scan の値 (D-33)。"f" は P-C、"k" は P-K (固定 k の稜線追跡)。
+_RIDGE_SCANS = ("f", "k")
+
+#: rayleigh_inversion の mode の値 (D-10)。
+_INVERSION_MODES = ("auto", "independent", "lci", "lci_damped")
+
+#: mode="auto" で減衰 LCI に解決する型 (insufficient は independent)。
+_LCI_CLASSES = (CLASS_NONE, CLASS_LOCALIZED, CLASS_FULL_LINE, CLASS_UNKNOWN)
+
+
+def _rms_summary(
+    inv_result: Union[Pseudo2DVsSection, RayleighInversionResult, LCIProfileResult],
+    cmp_x_list: List[float],
+) -> Dict[str, Any]:
+    """CMP ごとの残差 RMS [m/s] の要約 (D-13)。
+
+    ``Pseudo2DVsSection.percmpresults`` / ``LCIProfileResult.per_cmp_results`` /
+    単一の ``RayleighInversionResult`` から ``rms`` を集める。
+    有限の値が無ければ ``median`` / ``max`` は None。
+    """
+    if isinstance(inv_result, Pseudo2DVsSection):
+        results = list(inv_result.percmpresults)
+    elif isinstance(inv_result, LCIProfileResult):
+        results = list(inv_result.per_cmp_results)
+    else:
+        results = [inv_result]
+    rms = [float(r.rms) for r in results]
+    finite = np.asarray([v for v in rms if np.isfinite(v)], dtype=float)
+    return {
+        "cmp_x": [float(x) for x in cmp_x_list[: len(rms)]],
+        "rms": rms,
+        "median": float(np.median(finite)) if finite.size else None,
+        "max": float(np.max(finite)) if finite.size else None,
+    }
+
+
+def _diagnosis_message_ja(diag: Dict[str, Any]) -> str:
+    """診断情報の 1 行の要約 (UI がそのまま出す。plan.md §9.3、D-32)。
+
+    該当 CMP が無ければ x の括弧を、減衰 LCI でなければ λ の部分を、
+    基盤 Vs が無ければ基盤 Vs の部分を省く。
+    """
+    msg = f"{diag['label_ja']}：該当 {diag['n_hit_cmp']}/{diag['n_cmp']} CMP"
+    if diag["hit_cmp_x"]:
+        msg += f"（x = {min(diag['hit_cmp_x']):g}–{max(diag['hit_cmp_x']):g} m）"
+    msg += f"／ピッキング {diag['picking_used']}"
+    if diag["mode_resolved"] == "lci_damped" and diag["lambda_h_ratio"] is not None:
+        msg += f"／I-C λh/λv = {diag['lambda_h_ratio']:g}"
+    source = diag["basement_vs_source"]
+    if source is not None and diag["basement_vs"] is not None:
+        label = "入力" if source == "user" else "概算"
+        msg += f"／基盤 Vs {round(diag['basement_vs']):g} m/s（{label}）"
+    return msg
 
 
 def _resolve_forward(spec: Union[str, RayleighForwardSolver]) -> RayleighForwardSolver:
@@ -441,6 +541,7 @@ class RayleighInversion(PlotterWrapperMixin):
         misfit: Union[str, DispersionMisfit] = "weighted_l2",
         n_layers: int = 10,
         sensitivitycutoff: Optional[float] = None,  # noqa: ARG002 (kept for API parity)
+        engine: str = "lci",
         **engine_opts,
     ) -> LCIProfileResult:
         """全 K CMP の同時逆解析 (Laterally Constrained Inversion)。
@@ -465,13 +566,20 @@ class RayleighInversion(PlotterWrapperMixin):
             横方向 (CMP 間) スムージング正則化重み (>= 0)。
             0 に近づけると独立 1D inversion (DampedLSQ pseudo-2D) と同等になる。
         forward, misfit : str or instance
-            inversion core への dispatch (engine は "lci" 固定)。
+            inversion core への dispatch。
         n_layers : int
             init_models 省略時の初期モデル層数。
         sensitivitycutoff : float or None
             API 互換のためのみ受ける (LCI は section を直接返さない)。
+        engine : {"lci", "lci_damped"}, default "lci"
+            ``"lci"`` (既定) は従来の ``LCIEngine`` (``lambda_v`` / ``lambda_h``
+            をそのまま使う。挙動は従来どおり)。``"lci_damped"`` は
+            ``DampedLCIEngine`` (減衰 LCI。``lambda_v`` / ``lambda_h`` は使わず、
+            ``engine_opts`` の ``alpha_v`` / ``lambda_h_ratio`` から
+            ヤコビアンのノルムで無次元化した重みを自動で決める)。
         **engine_opts
-            LCIEngine に転送する option (max_iter, rms_tol, use_sparse 等)。
+            engine に転送する option (max_iter, rms_tol, use_sparse 等。
+            ``"lci_damped"`` では alpha_v, lambda_h_ratio も)。
 
         Returns
         -------
@@ -500,17 +608,26 @@ class RayleighInversion(PlotterWrapperMixin):
                 tmpl.copy_with_vs(tmpl.vs.copy()) for _ in range(K)
             ]
 
+        if engine not in ("lci", "lci_damped"):
+            raise ValueError(
+                f"engine must be 'lci' or 'lci_damped'; got {engine!r}"
+            )
+
         fwd_obj = _resolve_forward(forward)
         mis_obj = _resolve_misfit(misfit)
-        _, engine_cls = _resolve_engine_cls("lci")
+        _, engine_cls = _resolve_engine_cls(engine)
 
-        eng = engine_cls(
-            forward=fwd_obj,
-            misfit=mis_obj,
-            lambda_v=lambda_v,
-            lambda_h=lambda_h,
-            **engine_opts,
-        )
+        if engine == "lci_damped":
+            # 減衰 LCI は λv・λh をヤコビアンから自動で決める (alpha_v / lambda_h_ratio)
+            eng = engine_cls(forward=fwd_obj, misfit=mis_obj, **engine_opts)
+        else:
+            eng = engine_cls(
+                forward=fwd_obj,
+                misfit=mis_obj,
+                lambda_v=lambda_v,
+                lambda_h=lambda_h,
+                **engine_opts,
+            )
         result = eng.run_profile(
             cmp_x=cmp_x,
             picks=list(picks),
@@ -547,7 +664,7 @@ class RayleighInversion(PlotterWrapperMixin):
         n_layers: int = 10,
         vp_vs_ratio: float = float(np.sqrt(3.0)),
         rho: float = 2000.0,
-        mode: Literal["independent", "lci"] = "independent",
+        mode: Literal["auto", "independent", "lci", "lci_damped"] = "auto",
         method: Literal["haskell", "wavelength"] = "haskell",
         forward: Union[str, RayleighForwardSolver] = "thomson_haskell",
         misfit: Union[str, DispersionMisfit] = "weighted_l2",
@@ -570,8 +687,14 @@ class RayleighInversion(PlotterWrapperMixin):
         plot_dispersion_fit: bool = False,
         dispersion_fit_dir: Optional[str] = None,
         return_intermediate: bool = False,
-        picking_mode: str = "auto",
+        picking_mode: str = "recommended",
         cut_nyquist: Optional[bool] = None,
+        lambda_h_ratio: Optional[float] = None,
+        alpha_v: float = 1e-2,
+        picks_override: Optional[Dict[float, Dict[str, Any]]] = None,
+        basement_vs: Optional[float] = None,
+        ridge_scan: Literal["f", "k"] = "f",
+        progress: Optional[ProgressCallback] = None,
     ) -> Union[
         Pseudo2DVsSection,
         RayleighInversionResult,
@@ -629,6 +752,31 @@ class RayleighInversion(PlotterWrapperMixin):
           ``"lci"``
               ``mode="lci"`` で自動選択される横方向拘束同時逆解析。
               本引数で直接指定する必要はない。
+          ``mode`` が ``"lci_damped"`` に解決したとき (``mode="auto"`` の既定を
+          含む) は ``engine`` を無視して ``DampedLCIEngine`` を使う (警告あり)。
+
+        =================================================================
+        逆解析の方式 (``mode``。``method="haskell"`` のときのみ)
+        =================================================================
+        ``"auto"`` (**既定**)
+            複数 target・ピック 3 本以上で、推奨ピッキングの判定の型が
+            none / localized / full_line / unknown なら ``"lci_damped"``、
+            それ以外 (``picking_mode="auto"`` / ``"manual"`` で判定が無い、
+            単一 target、型が insufficient) は ``"independent"`` に解決する
+            (plan.md D-10)。λh/λv は ``lambda_h_ratio`` があればそれ、
+            無ければ型の対応 (none 0.1、localized 1、full_line 10、unknown 1)。
+        ``"lci_damped"``
+            減衰 LCI (``DampedLCIEngine``。研究側の写し)。λh/λv は
+            ``lambda_h_ratio``、None なら 1.0。単一 target では ``ValueError``。
+            CMP ごとの結果を ``Pseudo2DSectionBuilder`` で断面にして
+            ``Pseudo2DVsSection`` を返す (independent と同じ引数。D-11)。
+            LCI の要約は ``section.metadata["lci"]``。
+        ``"independent"``
+            CMP ごとに独立な 1D 逆解析 (従来の既定)。
+        ``"lci"``
+            旧 ``LCIEngine`` (``lambda_v`` / ``lambda_h``)。挙動・戻り値
+            (``LCIProfileResult``) は従来どおり。減衰が無く早期に停止する
+            欠陥があるため、新しい呼び出しでは ``"lci_damped"`` を使う。
 
         推奨する使い分け:
           - まず ``method="wavelength"`` で「データが何を支持しているか」を見る
@@ -666,9 +814,28 @@ class RayleighInversion(PlotterWrapperMixin):
           - float             : 単一 CMP (最近傍の CMP 位置にスナップ)
           - Sequence[float]   : 指定 CMP 群 (各値を最近傍にスナップ)
 
-        分散ピッキングモード:
-          - ``picking_mode="auto"``  (既定): 既存の auto-pick (argmax) + QC を
-            そのまま使い、GUI は起動しない。既存挙動 bit-for-bit。
+        分散ピッキングモード (レポート p83 の推奨手順。plan.md D-2、D-9):
+          - ``picking_mode="recommended"`` (**既定**): 分散像を走査して側方不均質の
+            型を判定し (``lateral_diagnosis``)、型に応じて ``"ridge"`` か
+            ``"ridge_cmp"`` を選ぶ (none / insufficient → ridge、localized /
+            full_line / unknown → ridge_cmp)。
+          - ``picking_mode="ridge"``: P-C。震源エネルギー帯の中で、振幅最大の
+            周波数から基本モードの稜線を両側へ辿る (``track_fundamental``)。
+          - ``picking_mode="ridge_cmp"``: P-C + P-E。全 CMP の稜線を CMP 方向の
+            移動中央値と照合し、外れた点を落とす (``enforce_cmp_consistency``)。
+            CMP が 3 本未満なら P-E を飛ばす。点が残らなくなった CMP は除外する。
+          新しい 3 値では判定 (走査・型・基盤 Vs) を常に行い、診断情報を返す
+          (下の「診断情報と I-A」)。
+          ``ridge_scan`` (新しい 3 値のときだけ有効。plan.md D-33、D-34) は最終ピックの
+          稜線の求め方を選ぶ。``"f"`` (既定) は P-C (周波数を固定して c の方向に探す)、
+          ``"k"`` は P-K (``picking_fk.fixed_k_ridge``。波数を固定して f の方向に最小 f の
+          極大を探し、群速度の上下限 0.1c ≤ U ≤ 1.5c のもとで k を動かしてたどる)。
+          ``"k"`` でも判定 (走査) と基盤 Vs の概算は P-C の稜線で行い、P-E と最終ピックだけが
+          P-K の稜線を使う。P-K が採れない CMP (受振 6 本未満、起点なし、5 点未満) は P-C に戻し、
+          理由を ``qc.metadata["pk_fallback"]`` に残す。auto / manual で ``"k"`` は ValueError。
+          - ``picking_mode="auto"``: 従来の auto-pick (argmax) + QC を
+            そのまま使い、GUI は起動しない。従来の既定と bit-for-bit 同一
+            (``mode`` を省略しても判定が無いので independent に解決する)。
           - ``picking_mode="manual"``: auto-pick + QC の結果を初期曲線として
             各 CMP ごとに対話的 GUI を起動し、ユーザーが調整/cleanup する。
             GUI は dispersion image を背景 (cmap=seismic) に表示し、初期曲線を
@@ -693,6 +860,23 @@ class RayleighInversion(PlotterWrapperMixin):
           ``Pseudo2DSectionBuilder`` の有効探査深度マスクを通じて
           2D Vs section の対応部分が NaN として出力される。
 
+        診断情報と I-A (レポート p83 (1)(3)。plan.md D-12〜D-15):
+          - 診断情報 ``picking_diagnosis`` (plan.md §9.3 の固定キー。型、該当 CMP、
+            使ったピッキング、P-E で落ちた CMP、λh/λv、解決した mode、基盤 Vs と
+            その出どころ・概算の内訳、1 行の要約 ``message_ja``)。新しい 3 値の
+            picking_mode でだけ作り、auto / manual では None。型が full_line なら
+            ``message_ja`` を ``RuntimeWarning`` で 1 回出す。
+          - 基盤 Vs (判定のしきい値): ``basement_vs`` があればその値、無ければ
+            分散像からの概算 (``estimate_basement_vs``。判定用で、基盤 Vs の推定値
+            ではない。層のある地盤では低めに出る)、それも無ければ型は unknown。
+          - I-A (波長-深度変換断面 ``wavelength_section``) を最終ピックから常に作る
+            (``method="wavelength"`` と同じ引数)。``method="haskell"`` で作れなければ
+            警告して None。
+          - 残差 RMS ``rms_summary`` = ``{"cmp_x", "rms", "median", "max"}`` [m/s]
+            (``method="wavelength"`` では None)。
+          ``return_intermediate=False`` のときは、結果に dict の ``metadata`` があれば
+          ``metadata["picking_diagnosis"]`` と ``metadata["wavelength_section"]`` に入れる。
+
         分散フィット画像 (任意・既定 OFF):
           plot_dispersion_fit=True かつ (show または dispersion_fit_dir) のとき、
           各 CMP の位相速度ー周波数エネルギー像にピッキング結果を重畳した
@@ -712,18 +896,24 @@ class RayleighInversion(PlotterWrapperMixin):
             (``offset_range`` / ``round_midpoint`` / ``min_fold`` 等)、
             ``cmp_mode="cmp"`` では ``cmp_gathering()`` へ渡る。
             gather が既に構築済みの場合は使われない。
-        picking_mode : str, default "auto"
-            ``"auto"`` (既定) は auto-pick + QC のみで GUI を起動しない (既存挙動)。
+        picking_mode : str, default "recommended"
+            ``"recommended"`` (既定) / ``"ridge"`` / ``"ridge_cmp"`` / ``"auto"`` /
+            ``"manual"``。上の「分散ピッキングモード」を参照。
+            ``"auto"`` は auto-pick + QC のみで GUI を起動しない (従来の既定)。
             ``"manual"`` は各 CMP で対話的分散ピッキング GUI を起動する
             (初期曲線 = auto-pick + QC 結果)。
             未知値は ``ValueError`` を送出する。
+        mode : str, default "auto"
+            ``"auto"`` (既定) / ``"lci_damped"`` / ``"independent"`` / ``"lci"``。
+            上の「逆解析の方式」を参照。未知値は ``ValueError``。
         cut_nyquist : bool or None, default None
             分散画像生成時に空間波数帯外の成分をゼロ化するか
             (``dispersion_curve(cut_nyquist=...)`` へ転送)。
             ``None`` (既定) は ``picking_mode`` に応じて解決する:
-            ``"auto"`` → ``True`` (従来どおり), ``"manual"`` → ``False``
+            ``"auto"`` → ``True`` (従来どおり)、それ以外 (``"manual"`` と
+            新しい 3 値) → ``False``
             (画像は切らず、帯外の無効化は pick 側の NaN マスクに任せる)。
-            bool を明示指定した場合はその値が両モードで優先される。
+            bool を明示指定した場合はその値がどのモードでも優先される。
             この引数は **画像生成のみ** を制御し、pick / inversion 側の
             Nyquist 帯マスクの有無には影響しない。
         plot_dispersion_fit : bool, default False
@@ -769,6 +959,27 @@ class RayleighInversion(PlotterWrapperMixin):
             ``method="wavelength"`` のときの ``z = lambda / depth_factor``。
             2.5 は ``build_default_init_model`` の感度深度係数と同じ。
             Tokimatsu 系の保守的な見積もりに寄せるなら 3.0。
+        lambda_h_ratio : float or None, default None
+            減衰 LCI の横方向の平滑化の強さ λh/λv (正)。与えれば型の対応より優先。
+            ``mode="lci_damped"`` で None なら 1.0。
+        alpha_v : float, default 1e-2
+            減衰 LCI の鉛直方向の平滑化の重み (ヤコビアンのノルムで無次元化。正)。
+        picks_override : dict or None, default None
+            ``{target_x: {"f": [...], "c": [...]}}``。最終ピックのうち最近傍の
+            target を差し替えてから逆解析と I-A を行う (UI の手動ピック編集用。
+            D-17)。キーは float か数値の文字列。2 点未満・形が違う曲線は警告して
+            飛ばす。差し替えた曲線の ``c_std`` は None。判定は差し替えの影響を
+            受けない。差し替えた x は ``picking_diagnosis["overridden_cmp_x"]``
+            (診断情報が無いときは intermediate の ``"overridden_cmp_x"``)。
+        basement_vs : float or None, default None
+            判定に使う基盤 Vs [m/s] (正)。None なら分散像から概算する (D-31)。
+        progress : callable or None, default None
+            ``progress(phase, done, total, **info)`` を呼ぶ。既定 ``None`` では呼ばない。
+            ``"cmp_cc"`` (上流の CMP-CC が無いときの内部実行)、``"picking"`` (CMP ターゲット
+            単位。終了時に ``qc_passed``・``n_targets``。ピック 0 件の ``RuntimeError`` より前)、
+            ``"inversion"`` (開始時に ``method``・``mode``。total は wavelength=1、independent=
+            ピック数、lci / lci_damped=0 で総数不明。独立 1D は CMP ごと、終了時に ``(t, t)``)。
+            callback の例外は握りつぶさない。
 
         Returns
         -------
@@ -776,18 +987,37 @@ class RayleighInversion(PlotterWrapperMixin):
             (target が単一 float でも K=1 の section を返す。逆解析を
              行わないため RayleighInversionResult に相当するものが無い)
         target が単一 float                         → RayleighInversionResult
-        target が複数 + mode="independent"          → Pseudo2DVsSection
+        target が複数 + mode が "independent" に解決 → Pseudo2DVsSection
+        target が複数 + mode が "lci_damped" に解決  → Pseudo2DVsSection
+            (``metadata["lci"]`` に LCI の要約。既定の呼び出しの型は従来と同じ)
         target が複数 + mode="lci"                  → LCIProfileResult
         return_intermediate=True                    → 中間物を含む dict
             (method="wavelength" では init_models は空リスト)
             (cmp_x / picks / qc / init_models に加え、各 CMP の分散エネルギー像
-             res_maps / f_meshes / c_meshes を並列リストで含む)
+             res_maps / f_meshes / c_meshes を並列リストで含む。
+             さらに picking_diagnosis / wavelength_section / rms_summary /
+             mode_resolved / picking_mode_resolved。lci_result は mode="lci" と
+             減衰 LCI のときに LCIProfileResult)
         """
         is_single = isinstance(target, (int, float)) and not isinstance(target, bool)
 
-        if picking_mode not in ("auto", "manual"):
+        if picking_mode not in _PICKING_MODES:
             raise ValueError(
-                f"picking_mode must be 'auto' or 'manual'; got {picking_mode!r}"
+                f"picking_mode must be one of {list(_PICKING_MODES)}; "
+                f"got {picking_mode!r}"
+            )
+        if ridge_scan not in _RIDGE_SCANS:
+            raise ValueError(
+                f"ridge_scan must be one of {list(_RIDGE_SCANS)}; got {ridge_scan!r}"
+            )
+        if ridge_scan == "k" and picking_mode in ("auto", "manual"):
+            raise ValueError(
+                "ridge_scan='k' needs picking_mode 'recommended', 'ridge' or "
+                f"'ridge_cmp'; got picking_mode={picking_mode!r}"
+            )
+        if mode not in _INVERSION_MODES:
+            raise ValueError(
+                f"mode must be one of {list(_INVERSION_MODES)}; got {mode!r}"
             )
         if method not in ("haskell", "wavelength"):
             raise ValueError(
@@ -797,27 +1027,38 @@ class RayleighInversion(PlotterWrapperMixin):
             raise ValueError(
                 f"cmp_mode must be 'cmp_cc' or 'cmp'; got {cmp_mode!r}"
             )
+        if lambda_h_ratio is not None and not float(lambda_h_ratio) > 0:
+            raise ValueError(
+                f"lambda_h_ratio must be None or positive; got {lambda_h_ratio!r}"
+            )
+        if not float(alpha_v) > 0:
+            raise ValueError(f"alpha_v must be positive; got {alpha_v!r}")
+        if basement_vs is not None and not float(basement_vs) > 0:
+            raise ValueError(
+                f"basement_vs must be None or positive; got {basement_vs!r}"
+            )
+        if mode == "lci_damped" and is_single:
+            raise ValueError(
+                "mode='lci_damped' needs multiple targets (laterally constrained "
+                "inversion couples neighbouring CMPs); got a single target"
+            )
 
-        # cut_nyquist=None は picking_mode に応じて解決する。
+        # cut_nyquist=None は picking_mode に応じて解決する (D-3)。
         # auto は従来どおり True (既存挙動を bit-for-bit 維持)、
-        # manual は画像を切らずに帯外を pick 側の NaN マスクへ委ねる。
+        # manual と新しい 3 値は画像を切らずに帯外を pick 側の NaN マスクへ委ねる。
         cut_nyquist_resolved = (
-            (picking_mode != "manual") if cut_nyquist is None else bool(cut_nyquist)
+            (picking_mode == "auto") if cut_nyquist is None else bool(cut_nyquist)
         )
 
         cmp_targets = self._resolve_targets(
-            target, axis=axis, cmp_kwargs=cmp_kwargs, cmp_mode=cmp_mode
+            target,
+            axis=axis,
+            cmp_kwargs=cmp_kwargs,
+            cmp_mode=cmp_mode,
+            progress=progress,
         )
 
-        (
-            cmp_x_list,
-            picks_list,
-            qc_results,
-            res_maps,
-            f_meshes,
-            c_meshes,
-        ) = self._collect_picks_with_qc(
-            cmp_targets,
+        collect_kwargs = dict(
             freq_range=freq_range,
             vel_range=vel_range,
             df=df,
@@ -831,6 +1072,44 @@ class RayleighInversion(PlotterWrapperMixin):
             cut_nyquist=cut_nyquist_resolved,
             cmp_mode=cmp_mode,
         )
+        diagnosis: Optional[Dict[str, Any]] = None
+        if picking_mode in ("auto", "manual"):
+            # 従来経路 (D-7)。_collect_picks_with_qc は変更しない。
+            (
+                cmp_x_list,
+                picks_list,
+                qc_results,
+                res_maps,
+                f_meshes,
+                c_meshes,
+            ) = self._collect_picks_with_qc(
+                cmp_targets, progress=progress, **collect_kwargs
+            )
+        else:
+            (
+                cmp_x_list,
+                picks_list,
+                qc_results,
+                res_maps,
+                f_meshes,
+                c_meshes,
+                diagnosis,
+            ) = self._collect_picks_recommended(
+                cmp_targets,
+                basement_vs=basement_vs,
+                ridge_scan=ridge_scan,
+                progress=progress,
+                **collect_kwargs,
+            )
+
+        notify(
+            progress,
+            "picking",
+            len(cmp_targets),
+            len(cmp_targets),
+            qc_passed=len(picks_list),
+            n_targets=len(cmp_targets),
+        )
 
         if len(picks_list) == 0:
             raise RuntimeError(
@@ -838,12 +1117,44 @@ class RayleighInversion(PlotterWrapperMixin):
                 "Loosen QC thresholds (qc_*) or widen freq_range/vel_range."
             )
 
-        if method == "wavelength":
-            # 逆解析を行わない経路。初期モデルも forward solver も使わない。
-            from src.inversion.rayleigh.section_wavelength import (
-                WavelengthDepthSectionBuilder,
+        # 手動ピック編集の差し替え (D-17)。判定 (diagnosis) は差し替えの影響を受けない。
+        overridden_cmp_x: List[float] = []
+        if picks_override:
+            overridden_cmp_x = self._apply_picks_override(
+                picks_override, cmp_x_list, picks_list, qc_results
             )
 
+        mode_resolved, lambda_h_ratio_resolved = self._resolve_inversion_mode(
+            mode,
+            method=method,
+            is_single=is_single,
+            n_picks=len(picks_list),
+            diagnosis_class=diagnosis["class"] if diagnosis is not None else None,
+            lambda_h_ratio=lambda_h_ratio,
+        )
+
+        if method == "wavelength":
+            _inv_total = 1
+        elif mode_resolved == "independent":
+            _inv_total = len(picks_list)
+        else:
+            _inv_total = 0
+        notify(
+            progress,
+            "inversion",
+            0,
+            _inv_total,
+            method=method,
+            mode=mode_resolved,
+        )
+
+        from src.inversion.rayleigh.section_wavelength import (
+            WavelengthDepthSectionBuilder,
+        )
+
+        lci_damped_result: Optional[LCIProfileResult] = None
+        if method == "wavelength":
+            # 逆解析を行わない経路。初期モデルも forward solver も使わない。
             init_models = []
             inv_result = WavelengthDepthSectionBuilder.build(
                 cmpx=np.asarray(cmp_x_list, dtype=float),
@@ -854,6 +1165,8 @@ class RayleighInversion(PlotterWrapperMixin):
                 vp_vs_ratio=vp_vs_ratio,
                 rho=rho,
             )
+            wavelength_section: Optional[Pseudo2DVsSection] = inv_result
+            notify(progress, "inversion", 1, 1)
         else:
             init_models = self._build_init_models(
                 picks_list,
@@ -864,25 +1177,83 @@ class RayleighInversion(PlotterWrapperMixin):
                 target_depth=target_depth,
             )
 
-            inv_result = self._run_inversion(
-                cmp_x_list=cmp_x_list,
-                picks_list=picks_list,
-                init_models=init_models,
-                is_single=is_single,
-                mode=mode,
-                forward=forward,
-                misfit=misfit,
-                engine=engine,
-                max_iter=max_iter,
-                rms_tol=rms_tol,
-                lambda0=lambda0,
-                lambda_v=lambda_v,
-                lambda_h=lambda_h,
-                sensitivitycutoff=sensitivitycutoff,
-                confidence_normalization=confidence_normalization,
-                depth_fraction=depth_fraction,
-                depth_range=depth_range,
-            )
+            if mode_resolved == "lci_damped":
+                if engine != "damped_lsq":
+                    warnings.warn(
+                        "engine argument is ignored when mode resolves to "
+                        "'lci_damped' (DampedLCIEngine is fixed)",
+                        stacklevel=2,
+                    )
+                inv_result, lci_damped_result = self._run_lci_damped_section(
+                    cmp_x_list=cmp_x_list,
+                    picks_list=picks_list,
+                    init_models=init_models,
+                    forward=forward,
+                    misfit=misfit,
+                    lambda_h_ratio=lambda_h_ratio_resolved,
+                    alpha_v=alpha_v,
+                    max_iter=max_iter,
+                    rms_tol=rms_tol,
+                    sensitivitycutoff=sensitivitycutoff,
+                    confidence_normalization=confidence_normalization,
+                    depth_fraction=depth_fraction,
+                    depth_range=depth_range,
+                )
+            else:
+                inv_result = self._run_inversion(
+                    cmp_x_list=cmp_x_list,
+                    picks_list=picks_list,
+                    init_models=init_models,
+                    is_single=is_single,
+                    mode=mode_resolved,
+                    forward=forward,
+                    misfit=misfit,
+                    engine=engine,
+                    max_iter=max_iter,
+                    rms_tol=rms_tol,
+                    lambda0=lambda0,
+                    lambda_v=lambda_v,
+                    lambda_h=lambda_h,
+                    sensitivitycutoff=sensitivitycutoff,
+                    confidence_normalization=confidence_normalization,
+                    depth_fraction=depth_fraction,
+                    depth_range=depth_range,
+                    progress=progress,
+                )
+
+            _inv_done = max(_inv_total, 1)
+            notify(progress, "inversion", _inv_done, _inv_done)
+
+            # I-A (波長-深度変換断面) は常に作る (D-12)。method="wavelength" と同じ引数。
+            try:
+                wavelength_section = WavelengthDepthSectionBuilder.build(
+                    cmpx=np.asarray(cmp_x_list, dtype=float),
+                    picked_curves=picks_list,
+                    depth_factor=depth_factor,
+                    n_depth=n_layers,
+                    depth_range=depth_range,
+                    vp_vs_ratio=vp_vs_ratio,
+                    rho=rho,
+                )
+            except ValueError as e:
+                warnings.warn(
+                    f"wavelength-depth section (I-A) could not be built ({e}); "
+                    "returning None for it",
+                    stacklevel=2,
+                )
+                wavelength_section = None
+
+        rms_summary = (
+            None if method == "wavelength" else _rms_summary(inv_result, cmp_x_list)
+        )
+
+        if diagnosis is not None:
+            diagnosis["lambda_h_ratio"] = lambda_h_ratio_resolved
+            diagnosis["mode_resolved"] = mode_resolved
+            diagnosis["overridden_cmp_x"] = overridden_cmp_x
+            diagnosis["message_ja"] = _diagnosis_message_ja(diagnosis)
+            if diagnosis["class"] == CLASS_FULL_LINE:
+                warnings.warn(diagnosis["message_ja"], RuntimeWarning, stacklevel=2)
 
         if (show or save_name) and isinstance(inv_result, Pseudo2DVsSection):
             self._run_with_plot(inv_result, show=show, save_name=save_name)
@@ -900,10 +1271,14 @@ class RayleighInversion(PlotterWrapperMixin):
             )
 
         if return_intermediate:
-            return {
+            out: Dict[str, Any] = {
                 "result": inv_result,
                 "section": inv_result if isinstance(inv_result, Pseudo2DVsSection) else None,
-                "lci_result": inv_result if isinstance(inv_result, LCIProfileResult) else None,
+                "lci_result": (
+                    inv_result
+                    if isinstance(inv_result, LCIProfileResult)
+                    else lci_damped_result
+                ),
                 "single_result": (
                     inv_result if isinstance(inv_result, RayleighInversionResult) else None
                 ),
@@ -914,7 +1289,22 @@ class RayleighInversion(PlotterWrapperMixin):
                 "res_maps": res_maps,
                 "f_meshes": f_meshes,
                 "c_meshes": c_meshes,
+                "picking_diagnosis": diagnosis,
+                "wavelength_section": wavelength_section,
+                "rms_summary": rms_summary,
+                "mode_resolved": mode_resolved,
+                "picking_mode_resolved": picking_mode,
             }
+            if diagnosis is None:
+                # 診断情報が無い経路 (auto / manual) でも差し替えた target を残す
+                out["overridden_cmp_x"] = overridden_cmp_x
+            return out
+
+        meta = getattr(inv_result, "metadata", None)
+        if isinstance(meta, dict):
+            meta["picking_diagnosis"] = diagnosis
+            if wavelength_section is not inv_result:
+                meta["wavelength_section"] = wavelength_section
         return inv_result
 
     # -----------------------------------------------------------------
@@ -928,6 +1318,7 @@ class RayleighInversion(PlotterWrapperMixin):
         axis: str,
         cmp_kwargs: Optional[dict],
         cmp_mode: Literal["cmp_cc", "cmp"] = "cmp_cc",
+        progress: Optional[ProgressCallback] = None,
     ) -> List[float]:
         """target 引数を CMP x 位置のリストに正規化する。
 
@@ -961,7 +1352,7 @@ class RayleighInversion(PlotterWrapperMixin):
                     "pair selection / binning / normalization.",
                     stacklevel=3,
                 )
-                self.cmp_cc(**defaults)
+                self.cmp_cc(**defaults, progress=progress)
 
             all_targets = np.asarray(self.cmp_cc_targets, dtype=float)
             if all_targets.size == 0:
@@ -1039,6 +1430,7 @@ class RayleighInversion(PlotterWrapperMixin):
         picking_mode: str = "auto",
         cut_nyquist: bool = True,
         cmp_mode: Literal["cmp_cc", "cmp"] = "cmp_cc",
+        progress: Optional[ProgressCallback] = None,
     ) -> Tuple[
         List[float],
         List[PickedDispersionCurve],
@@ -1099,6 +1491,13 @@ class RayleighInversion(PlotterWrapperMixin):
         cc_dx_mismatch_warned = False
 
         for cmp_idx, tgt in enumerate(cmp_targets):
+            notify(
+                progress,
+                "picking",
+                cmp_idx,
+                len(cmp_targets),
+                qc_passed=len(picks_list),
+            )
             # return_amplitude=True では 6-tuple が返る。ただし
             # dispersion_curve を差し替えている呼び出し側 (テストダブル等) が
             # 旧 5-tuple を返す可能性があるため、両方を受ける。
@@ -1335,6 +1734,657 @@ class RayleighInversion(PlotterWrapperMixin):
 
         return cmp_x_list, picks_list, qc_results, res_maps, f_meshes, c_meshes
 
+    def _collect_picks_recommended(
+        self,
+        cmp_targets: List[float],
+        *,
+        freq_range: Tuple[float, float],
+        vel_range: Tuple[float, float],
+        df: float,
+        dc: float,
+        qc_min_energy_ratio: float,
+        qc_continuity_rel_jump: float,
+        qc_max_secondary_peak_ratio: float,
+        qc_min_valid_points: int,
+        n_freq_resample: Optional[int],
+        picking_mode: str,
+        cut_nyquist: bool,
+        cmp_mode: Literal["cmp_cc", "cmp"] = "cmp_cc",
+        basement_vs: Optional[float] = None,
+        ridge_scan: Literal["f", "k"] = "f",
+        progress: Optional[ProgressCallback] = None,
+    ) -> Tuple[
+        List[float],
+        List[PickedDispersionCurve],
+        List[DispersionPickQCResult],
+        List[np.ndarray],
+        List[np.ndarray],
+        List[np.ndarray],
+        Dict[str, Any],
+    ]:
+        """レポート p83 の推奨手順でピッキングする (picking_mode="recommended"/"ridge"/"ridge_cmp")。
+
+        ``_collect_picks_with_qc`` の auto / manual 経路は変えずに、別のメソッドとして
+        2 段で処理する (D-7)。
+
+        1 段目 (CMP ごと):
+          ``dispersion_curve`` の呼び方・dx と N の決め方・QC の引数は
+          ``_collect_picks_with_qc`` と同じ。QC は ``c_raw`` / 有効域 / ``c_std`` を
+          得るために呼ぶ (``qc.picked`` が None でも飛ばさない)。エネルギー帯
+          ``energetic_band(amp, qc_min_energy_ratio)`` の内側で P-C
+          (``track_fundamental``、帯内の ``argmax(amp)`` を起点) を作る。
+          ``amp`` が無ければ全帯域・中央を起点にし、警告を 1 回出す (D-5)。
+          dx か N が取れない CMP は警告して飛ばす。
+          ``ridge_scan="k"`` なら、同じ波形 (``_get_data`` と cc のトレース除外) を読み直して
+          P-K (``fixed_k_ridge``) の稜線も作り、``pick_ridge`` に入れる (採れなければ P-C)。
+          ``"f"`` なら ``pick_ridge`` は P-C の稜線そのもの (D-33、D-34)。
+
+        基盤 Vs (D-31):
+          ``basement_vs`` があればその値 (出どころ "user")、無ければ
+          ``estimate_basement_vs`` の概算 ("estimated")、それも無ければ None
+          (型は "unknown")。概算は利用者の値があっても計算して診断情報に残す。
+
+        判定とピッキング:
+          CMP ごとに ``scan_high_velocity_argmax``、全体で
+          ``classify_lateral_heterogeneity``。走査は ``ridge_scan`` によらず P-C の稜線を使う。
+          "recommended" は型に応じて
+          "ridge" (P-C) か "ridge_cmp" (P-C + P-E) を選ぶ (D-9)。P-E
+          (``enforce_cmp_consistency``) は CMP が 3 本以上のときだけ掛け、
+          落ちた CMP は除外して警告 1 回と ``pe_dropped_cmp_x`` に残す (D-16)。
+
+        2 段目 (CMP ごと):
+          分枝の f / c を ``_collect_picks_with_qc`` と同じ順序・同じ条件で後処理する
+          (帯マスク → 最長区間 → 再構築 → metadata → n_freq_resample → 最終ガード)。
+          分枝は ``pick_ridge`` (P-E を掛けたあと)。
+          ``c_std`` は QC ピックから内挿する (D-6)。``qc.picked`` は P-C / P-E の
+          ピックで置き換え、``qc.c_raw`` などは QC のまま残す。metadata には既存の
+          キーに加えて ``picking_method``、``energetic_band`` ([f_lo, f_hi] Hz)、
+          ``high_c_hits`` ({"f": [...], "c": [...]}) を入れる。``ridge_scan="k"`` のときだけ
+          ``ridge_scan``、``pk_seed`` ("dominant" / "sharpest" / None)、``pk_fallback``
+          (None / "n_receivers" / "no_seed" / "too_short" / "no_traces")、``pk_energy_band_hz``
+          ([f_lo, f_hi] Hz か None)、``pk_n_raw`` も入れる (``"f"`` では足さない)。
+
+        Returns
+        -------
+        ``_collect_picks_with_qc`` と同じ 6 リストに、診断情報の dict
+        (plan.md §9.3 のキー。``lambda_h_ratio`` / ``mode_resolved`` /
+        ``overridden_cmp_x`` / ``message_ja`` は呼び出し側で埋める) を足した 7 個。
+        """
+        cmp_x_list: List[float] = []
+        picks_list: List[PickedDispersionCurve] = []
+        qc_results: List[DispersionPickQCResult] = []
+        res_maps: List[np.ndarray] = []
+        f_meshes: List[np.ndarray] = []
+        c_meshes: List[np.ndarray] = []
+
+        gather_type = "cc" if cmp_mode == "cmp_cc" else "cmp"
+        cc_interval = None
+        if gather_type == "cc":
+            _cc_iv = getattr(self, "cmp_cc_interval", None)
+            if _cc_iv is not None and np.isfinite(_cc_iv) and float(_cc_iv) > 0:
+                cc_interval = float(_cc_iv)
+        cc_dx_mismatch_warned = False
+        amp_missing_warned = False
+
+        # ---------------- 1 段目: 分散像・QC・P-C を全 CMP 分そろえる ----------------
+        stage1: List[Dict[str, Any]] = []
+        for _pk_idx, tgt in enumerate(cmp_targets):
+            notify(progress, "picking", _pk_idx, len(cmp_targets))
+            _disp = self.dispersion_curve(
+                tgt,
+                freq=list(freq_range),
+                c=list(vel_range),
+                df=df,
+                dc=dc,
+                show=False,
+                cut_nyquist=cut_nyquist,
+                zeropadding = 16384*8,
+                return_amplitude=True,
+                gather=gather_type,
+            )
+            res, f_mesh, c_mesh, dx_cmp, n_sensors_cmp = _disp[:5]
+            amp_cmp = _disp[5] if len(_disp) > 5 else None
+            if res is None:
+                warnings.warn(
+                    f"CMP {tgt}: dispersion_curve failed (insufficient traces); skipped",
+                    stacklevel=3,
+                )
+                continue
+
+            dx_arg = dx_cmp if (not np.isnan(dx_cmp) and dx_cmp > 0) else None
+            if cc_interval is not None:
+                if (
+                    dx_arg is not None
+                    and not cc_dx_mismatch_warned
+                    and abs(dx_arg - cc_interval) > 0.5 * cc_interval
+                ):
+                    cc_dx_mismatch_warned = True
+                    warnings.warn(
+                        f"CMP-CC: gather offset spacing at CMP {tgt} "
+                        f"({dx_arg:.4g} m) deviates from self.cmp_cc_interval "
+                        f"({cc_interval:.4g} m) by more than 50%; using "
+                        "self.cmp_cc_interval for the Nyquist band. Check the "
+                        "offset binning (round_offset / offset_tol) if this is "
+                        "unexpected. (warned once per call)",
+                        stacklevel=3,
+                    )
+                dx_arg = cc_interval
+
+            nr_arg = (
+                int(n_sensors_cmp)
+                if (n_sensors_cmp is not None and n_sensors_cmp > 0)
+                else None
+            )
+
+            qc = quality_control_dispersion_pick(
+                res,
+                f_mesh,
+                c_mesh,
+                dx=dx_arg,
+                n_receivers=nr_arg,
+                min_energy_ratio=qc_min_energy_ratio,
+                continuity_rel_jump=qc_continuity_rel_jump,
+                max_secondary_peak_ratio=qc_max_secondary_peak_ratio,
+                min_valid_points=qc_min_valid_points,
+                amplitude_spectrum=amp_cmp,
+            )
+
+            if dx_arg is None or nr_arg is None:
+                warnings.warn(
+                    f"CMP {tgt}: gather offset spacing or receiver count is not "
+                    "available; ridge picking needs both; skipped",
+                    stacklevel=3,
+                )
+                continue
+
+            f_grid = np.asarray(f_mesh, dtype=float).ravel()
+            c_grid = np.asarray(c_mesh, dtype=float).ravel()
+            # 向きを (n_f, n_c) にそろえる (QC の Step A と同じ判定: (n_f, n_c) を優先)
+            res_fc = np.asarray(res, dtype=float)
+            if res_fc.shape != (f_grid.size, c_grid.size):
+                res_fc = res_fc.T
+
+            amp_arr = None
+            if amp_cmp is not None:
+                amp_arr = np.asarray(amp_cmp, dtype=float).ravel()
+                if amp_arr.shape != (f_grid.size,):
+                    amp_arr = None
+            if amp_arr is None:
+                if not amp_missing_warned:
+                    amp_missing_warned = True
+                    warnings.warn(
+                        "dispersion_curve returned no amplitude spectrum; ridge "
+                        "picking uses the whole frequency band and starts from its "
+                        "centre (warned once per call)",
+                        stacklevel=3,
+                    )
+                i0, i1 = 0, int(f_grid.size)
+                start_index = None
+            else:
+                i0, i1 = energetic_band(amp_arr, qc_min_energy_ratio)
+                start_index = int(np.argmax(amp_arr[i0:i1]))
+
+            ridge = track_fundamental(
+                res_fc[i0:i1],
+                f_grid[i0:i1],
+                c_grid,
+                dx=dx_arg,
+                n_receivers=nr_arg,
+                c_max_limit=float(c_grid[-1]),
+                start_index=start_index,
+            )
+            pick_ridge = ridge
+            pk_meta = None
+            if ridge_scan == "k":
+                pick_ridge, pk_meta = self._fixed_k_pick_ridge(
+                    tgt, gather_type, f_grid, c_grid,
+                    dx=dx_arg, nr=nr_arg, amp=amp_arr, res_fc=res_fc,
+                    band=(int(i0), int(i1)),
+                )
+                if pick_ridge is None:
+                    pick_ridge = ridge
+            stage1.append(
+                dict(
+                    tgt=float(tgt), res=res, res_fc=res_fc, f_mesh=f_mesh,
+                    c_mesh=c_mesh, f_grid=f_grid, c_grid=c_grid, amp=amp_arr,
+                    band=(int(i0), int(i1)), ridge=ridge, qc=qc,
+                    dx=dx_arg, nr=nr_arg, pick_ridge=pick_ridge, pk_meta=pk_meta,
+                )
+            )
+
+        xs = [s["tgt"] for s in stage1]
+
+        # ---------------- 基盤 Vs の解決 (D-31) ----------------
+        estimate = None
+        with_ridge = [s for s in stage1 if s["ridge"].n > 0]
+        if with_ridge:
+            f0, c0 = with_ridge[0]["f_grid"], with_ridge[0]["c_grid"]
+            same_grid = [
+                s for s in with_ridge
+                if np.array_equal(s["f_grid"], f0) and np.array_equal(s["c_grid"], c0)
+            ]
+            if len(same_grid) < len(with_ridge):
+                warnings.warn(
+                    "dispersion images do not share one (f, c) grid; the basement Vs "
+                    f"estimate uses {len(same_grid)} of {len(with_ridge)} CMPs",
+                    stacklevel=3,
+                )
+            estimate = estimate_basement_vs(
+                [s["res_fc"] for s in same_grid],
+                f0,
+                c0,
+                [s["amp"] for s in same_grid],
+                [s["ridge"] for s in same_grid],
+                cmp_x=[s["tgt"] for s in same_grid],
+            )
+        if basement_vs is not None:
+            bvs, bvs_source = float(basement_vs), "user"
+        elif estimate is not None and estimate.value is not None:
+            bvs, bvs_source = float(estimate.value), "estimated"
+        else:
+            bvs, bvs_source = None, None
+
+        # ---------------- 走査と判定 ----------------
+        hits = []
+        for s in stage1:
+            amp_scan = s["amp"] if s["amp"] is not None else np.ones(s["f_grid"].size)
+            hits.append(
+                scan_high_velocity_argmax(
+                    s["res_fc"],
+                    s["f_grid"],
+                    s["c_grid"],
+                    amp_scan,
+                    cmp_x=s["tgt"],
+                    dx=s["dx"],
+                    n_receivers=s["nr"],
+                    basement_vs=bvs,
+                    ridge=s["ridge"],
+                    energy_ratio=qc_min_energy_ratio,
+                )
+            )
+        diag = classify_lateral_heterogeneity(hits, basement_vs=bvs)
+
+        picking_used = (
+            diag.recommended_picking() if picking_mode == "recommended" else picking_mode
+        )
+
+        # ---------------- P-E (D-16) ----------------
+        ridges: List[Optional[RidgeBranch]] = [s["pick_ridge"] for s in stage1]
+        pe_dropped: List[float] = []
+        if picking_used == "ridge_cmp":
+            if len(stage1) >= 3:
+                pe_out, _ = enforce_cmp_consistency(ridges, xs)
+                pe_dropped = [
+                    x for x, before, after in zip(xs, ridges, pe_out)
+                    if after is None and before is not None and before.n > 0
+                ]
+                ridges = pe_out
+                if pe_dropped:
+                    warnings.warn(
+                        f"CMP consistency check (P-E) dropped {len(pe_dropped)} CMP(s): "
+                        f"x = {', '.join(f'{x:g}' for x in pe_dropped)} m",
+                        stacklevel=3,
+                    )
+            else:
+                warnings.warn(
+                    f"CMP consistency check (P-E) needs 3 or more CMPs "
+                    f"(got {len(stage1)}); skipped and ridge picking is used",
+                    stacklevel=3,
+                )
+                picking_used = "ridge"
+
+        # ---------------- 2 段目: 後処理 (_collect_picks_with_qc と同じ順序・条件) ----------------
+        for s, ridge, hit in zip(stage1, ridges, hits):
+            tgt = s["tgt"]
+            if ridge is None:
+                if tgt in pe_dropped:
+                    continue
+                ridge = RidgeBranch(f=np.empty(0), c=np.empty(0), amp=np.empty(0))
+            qc = s["qc"]
+            dx_arg, nr_arg = s["dx"], s["nr"]
+            f_grid, c_grid = s["f_grid"], s["c_grid"]
+
+            pick_mode_id = qc.picked.mode if qc.picked is not None else 0
+            f_dense = np.asarray(ridge.f, dtype=float)
+            c_dense = np.asarray(ridge.c, dtype=float)
+            c_std_dense = self._interp_c_std(qc.picked, f_dense)
+
+            c_dense = _mask_outside_nyquist_band(
+                f_dense,
+                c_dense,
+                dx=dx_arg,
+                n_receivers=nr_arg,
+                c_range=(
+                    (float(c_grid[0]), float(c_grid[-1]))
+                    if c_grid.size >= 2
+                    else None
+                ),
+            )
+            valid = (
+                np.isfinite(f_dense)
+                & np.isfinite(c_dense)
+                & (f_dense > 0)
+                & (c_dense > 0)
+            )
+            valid = _longest_true_run(valid)
+            if int(np.count_nonzero(valid)) < 2:
+                warnings.warn(
+                    f"CMP {tgt}: fewer than 2 dispersion points remain inside the "
+                    "Nyquist band after masking; skipped",
+                    stacklevel=3,
+                )
+                continue
+
+            qc.picked = PickedDispersionCurve(
+                f=f_dense[valid],
+                c=c_dense[valid],
+                c_std=c_std_dense[valid] if c_std_dense is not None else None,
+                mode=pick_mode_id,
+            )
+            qc.metadata["dense_f"] = f_dense
+            qc.metadata["dense_c"] = c_dense
+            qc.metadata["nyquist_masked_points"] = int(
+                np.count_nonzero(~np.isfinite(c_dense))
+            )
+            qc.metadata["cmp_mode"] = cmp_mode
+            qc.metadata["gather"] = gather_type
+            qc.metadata["qc_dx"] = dx_arg
+            qc.metadata["qc_n_receivers"] = nr_arg
+            i0, i1 = s["band"]
+            qc.metadata["picking_method"] = picking_used
+            qc.metadata["energetic_band"] = [float(f_grid[i0]), float(f_grid[i1 - 1])]
+            qc.metadata["high_c_hits"] = {
+                "f": [float(v) for v in hit.f],
+                "c": [float(v) for v in hit.c],
+            }
+            if s["pk_meta"] is not None:
+                pk_meta = s["pk_meta"]
+                qc.metadata["ridge_scan"] = ridge_scan
+                qc.metadata["pk_seed"] = pk_meta["seed"]
+                qc.metadata["pk_fallback"] = pk_meta["fallback"]
+                qc.metadata["pk_energy_band_hz"] = pk_meta["energy_band_hz"]
+                qc.metadata["pk_n_raw"] = int(pk_meta["n_raw"])
+
+            if n_freq_resample is not None:
+                f_raw = np.asarray(qc.picked.f, dtype=float)
+                c_raw = np.asarray(qc.picked.c, dtype=float)
+                n_rs = min(int(n_freq_resample), f_raw.size)
+                f_rs = np.linspace(f_raw[0], f_raw[-1], n_rs)
+                c_rs = np.interp(f_rs, f_raw, c_raw)
+                cstd_rs = (
+                    np.interp(f_rs, f_raw, qc.picked.c_std)
+                    if qc.picked.c_std is not None
+                    else None
+                )
+                qc.picked = PickedDispersionCurve(
+                    f=f_rs, c=c_rs, c_std=cstd_rs, mode=qc.picked.mode
+                )
+
+            pf = np.asarray(qc.picked.f, dtype=float)
+            pc = np.asarray(qc.picked.c, dtype=float)
+            if pf.size == 0 or pc.size == 0:
+                warnings.warn(
+                    f"CMP {tgt}: picked dispersion curve is empty "
+                    "after QC/resample; skipped",
+                    stacklevel=3,
+                )
+                continue
+            nonpos = (
+                np.any(pf <= 0)
+                | np.any(pc <= 0)
+                | np.any(~np.isfinite(pf))
+                | np.any(~np.isfinite(pc))
+            )
+            if nonpos:
+                fm = float(np.min(pf)) if pf.size else float("nan")
+                cm = float(np.min(pc)) if pc.size else float("nan")
+                warnings.warn(
+                    f"CMP {tgt}: picked dispersion curve contains "
+                    "non-positive or non-finite points "
+                    f"(f_min={fm:.6g}, c_min={cm:.6g}); skipped",
+                    stacklevel=3,
+                )
+                continue
+
+            cmp_x_list.append(float(tgt))
+            picks_list.append(qc.picked)
+            qc_results.append(qc)
+            res_maps.append(s["res"])
+            f_meshes.append(s["f_mesh"])
+            c_meshes.append(s["c_mesh"])
+
+        # plan.md §9.3 のキー順。lambda_h_ratio / mode_resolved / overridden_cmp_x /
+        # message_ja は rayleigh_inversion が逆解析の方式を決めてから埋める。
+        diagnosis: Dict[str, Any] = {
+            "rule_id": diag.rule_id,
+            "rule_params": dict(diag.rule_params),
+            "basement_vs": diag.basement_vs,
+            "class": diag.cls,
+            "label_ja": diag.label_ja,
+            "n_cmp": int(diag.n_cmp),
+            "n_hit_cmp": int(diag.n_hit_cmp),
+            "hit_fraction": float(diag.hit_fraction),
+            "hit_cmp_x": [float(x) for x in diag.hit_cmp_x],
+            "picking_used": picking_used,
+            "ridge_scan": ridge_scan,
+            "pe_dropped_cmp_x": pe_dropped,
+            "lambda_h_ratio": None,
+            "mode_resolved": None,
+            "inversion_applicable": bool(diag.inversion_applicable),
+            "overridden_cmp_x": [],
+            "basement_vs_source": bvs_source,
+            "basement_vs_estimate": estimate.to_dict() if estimate is not None else None,
+            "message_ja": "",
+        }
+        return (
+            cmp_x_list, picks_list, qc_results, res_maps, f_meshes, c_meshes, diagnosis
+        )
+
+    def _fixed_k_pick_ridge(
+        self,
+        tgt: float,
+        gather_type: str,
+        f_grid: np.ndarray,
+        c_grid: np.ndarray,
+        *,
+        dx: float,
+        nr: int,
+        amp: Optional[np.ndarray],
+        res_fc: np.ndarray,
+        band: Tuple[int, int],
+    ) -> Tuple[Optional[RidgeBranch], Dict[str, Any]]:
+        """P-K の稜線 (plan.md §8.8)。``dispersion_curve`` と同じ波形を読み直して ``fixed_k_ridge`` に渡す。
+
+        波形は ``_get_data(tgt, [0, 1.7])`` (``dispersion_curve`` の既定の t)、cc なら既定の閾値で
+        ``_apply_cc_trace_filter`` を通す (``dispersion_curve`` で 1 度出た警告は繰り返さない)。
+        ``d`` は ``dispersion_curve`` が位相に使う値をそのまま使う (scale を掛けない)。
+        ``n_fft`` は ``dispersion_curve`` 呼び出しの zeropadding (16384*8) を足した長さ。
+        """
+        tr, d, _, _ = self._get_data(tgt, [0, 1.7], gather=gather_type)
+        if gather_type == "cc":
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                tr, d = self._apply_cc_trace_filter(
+                    tgt, tr, d, absolute_threshold=0.0, relative_threshold=1e-12
+                )
+        tr = np.asarray(tr, dtype=float)
+        if tr.ndim != 2 or tr.shape[0] == 0:
+            return None, {
+                "seed": None, "fallback": "no_traces", "energy_band_hz": None, "n_raw": 0
+            }
+        return fixed_k_ridge(
+            tr,
+            np.asarray(d, dtype=float),
+            float(self.fs),
+            f_grid,
+            c_grid,
+            dx=dx,
+            n_receivers=nr,
+            n_fft=int(tr.shape[1]) + 16384 * 8,
+            amp=amp,
+            res_fc=res_fc,
+            band=band,
+        )
+
+    @staticmethod
+    def _apply_picks_override(
+        picks_override: Dict[Any, Dict[str, Any]],
+        cmp_x_list: List[float],
+        picks_list: List[PickedDispersionCurve],
+        qc_results: List[DispersionPickQCResult],
+    ) -> List[float]:
+        """手動ピック編集 ``{target_x: {"f": [...], "c": [...]}}`` を最終ピックに当てる (D-17)。
+
+        キー (float か数値の文字列) は最近傍の target に吸着する。2 点未満・f と c の
+        形が違う・有限の正の値でない曲線は警告して飛ばす。差し替えた曲線の
+        ``c_std`` は None、``mode`` は差し替え前を引き継ぐ。``qc.picked`` も同じ
+        曲線に置き換える。差し替えた target の x を返す (重複なし、差し替え順)。
+        """
+        xs = np.asarray(cmp_x_list, dtype=float)
+        replaced: List[float] = []
+        for key, curve in picks_override.items():
+            try:
+                x_key = float(key)
+            except (TypeError, ValueError):
+                warnings.warn(
+                    f"picks_override key {key!r} is not a number; skipped",
+                    stacklevel=3,
+                )
+                continue
+            try:
+                f = np.asarray(curve["f"], dtype=float)
+                c = np.asarray(curve["c"], dtype=float)
+            except (TypeError, KeyError, ValueError):
+                warnings.warn(
+                    f"picks_override[{key!r}] must be a dict with 'f' and 'c'; skipped",
+                    stacklevel=3,
+                )
+                continue
+            if f.ndim != 1 or f.shape != c.shape or f.size < 2:
+                warnings.warn(
+                    f"picks_override[{key!r}] needs 1-D 'f' and 'c' of the same "
+                    f"length with 2 or more points (got {f.shape}, {c.shape}); skipped",
+                    stacklevel=3,
+                )
+                continue
+            if not (
+                np.all(np.isfinite(f)) and np.all(np.isfinite(c))
+                and np.all(f > 0) and np.all(c > 0)
+            ):
+                warnings.warn(
+                    f"picks_override[{key!r}] contains non-positive or non-finite "
+                    "points; skipped",
+                    stacklevel=3,
+                )
+                continue
+            idx = int(np.argmin(np.abs(xs - x_key)))
+            new_pick = PickedDispersionCurve(
+                f=f, c=c, c_std=None, mode=picks_list[idx].mode
+            )
+            picks_list[idx] = new_pick
+            qc_results[idx].picked = new_pick
+            if float(xs[idx]) not in replaced:
+                replaced.append(float(xs[idx]))
+        return replaced
+
+    @staticmethod
+    def _resolve_inversion_mode(
+        mode: str,
+        *,
+        method: str,
+        is_single: bool,
+        n_picks: int,
+        diagnosis_class: Optional[str],
+        lambda_h_ratio: Optional[float],
+    ) -> Tuple[str, Optional[float]]:
+        """mode と λh/λv を解決する (D-10)。``(mode_resolved, lambda_h_ratio)`` を返す。
+
+        - ``"auto"``: ``method="haskell"``、複数 target、ピック 3 本以上、診断情報があり
+          型が none / localized / full_line / unknown のとき ``"lci_damped"``、
+          それ以外は ``"independent"``。λh/λv は ``lambda_h_ratio`` が与えられれば
+          それ、無ければ型の対応 (none 0.1、localized 1、full_line 10、unknown 1)。
+        - ``"lci_damped"``: λh/λv は ``lambda_h_ratio``、None なら 1.0。
+        - ``"independent"`` / ``"lci"``: そのまま (λh/λv は None)。
+        ``method="wavelength"`` では逆解析を行わないので λh/λv は None
+        (``"auto"`` は ``"independent"`` に解決する)。
+        """
+        if method != "haskell":
+            return ("independent" if mode == "auto" else mode), None
+        if mode == "auto":
+            if (
+                not is_single
+                and n_picks >= 3
+                and diagnosis_class in _LCI_CLASSES
+            ):
+                ratio = (
+                    float(lambda_h_ratio)
+                    if lambda_h_ratio is not None
+                    else float(LAMBDA_H_RATIO_BY_CLASS[diagnosis_class])
+                )
+                return "lci_damped", ratio
+            return "independent", None
+        if mode == "lci_damped":
+            return "lci_damped", (
+                float(lambda_h_ratio) if lambda_h_ratio is not None else 1.0
+            )
+        return mode, None
+
+    def _run_lci_damped_section(
+        self,
+        *,
+        cmp_x_list: List[float],
+        picks_list: List[PickedDispersionCurve],
+        init_models: List[LayeredEarthModel],
+        forward: Union[str, RayleighForwardSolver],
+        misfit: Union[str, DispersionMisfit],
+        lambda_h_ratio: float,
+        alpha_v: float,
+        max_iter: int,
+        rms_tol: float,
+        sensitivitycutoff: Optional[float],
+        depth_fraction: float,
+        depth_range: Optional[np.ndarray] = None,
+        confidence_normalization: str = "per_cmp",
+    ) -> Tuple[Pseudo2DVsSection, LCIProfileResult]:
+        """減衰 LCI を解き、CMP ごとの結果を Pseudo2DVsSection にする (D-11)。
+
+        断面化の引数は independent (``_run_inversion``) と同じ。LCI の要約は
+        ``section.metadata["lci"]`` に入れ、``LCIProfileResult`` も返す。
+        """
+        cmpx = np.asarray(cmp_x_list, dtype=float)
+        lci = self.rayleigh_vs_inversion_lci(
+            cmp_x=cmpx,
+            picks=picks_list,
+            init_models=init_models,
+            forward=forward,
+            misfit=misfit,
+            engine="lci_damped",
+            alpha_v=alpha_v,
+            lambda_h_ratio=lambda_h_ratio,
+            max_iter=max_iter,
+            rms_tol=rms_tol,
+        )
+        section = Pseudo2DSectionBuilder.build(
+            cmpx=cmpx,
+            results=lci.per_cmp_results,
+            sensitivitycutoff=sensitivitycutoff,
+            picked_curves=picks_list,
+            depth_fraction=depth_fraction,
+            depth_range=depth_range,
+            confidence_normalization=confidence_normalization,
+        )
+        section.metadata["lci"] = {
+            "engine": "lci_damped",
+            "lambda_h_ratio": float(lambda_h_ratio),
+            "alpha_v": float(alpha_v),
+            "lambda_v": lci.lambda_v,
+            "lambda_h": lci.lambda_h,
+            "n_iter": lci.n_iter,
+            "converged": lci.converged,
+            "joint_rms_history": list(lci.joint_rms_history),
+        }
+        return section, lci
+
     @staticmethod
     def _manual_initial_curve(
         qc: DispersionPickQCResult,
@@ -1476,8 +2526,11 @@ class RayleighInversion(PlotterWrapperMixin):
         depth_fraction: float,
         depth_range: Optional[np.ndarray] = None,
         confidence_normalization: str = "per_cmp",
+        progress: Optional[ProgressCallback] = None,
     ) -> Union[Pseudo2DVsSection, RayleighInversionResult, LCIProfileResult]:
         """mode 分岐で 1D / profile / LCI のいずれかを実行する。
+
+        ``progress`` は独立 1D の CMP ごとに ``("inversion", i+1, K)`` を通知する。
 
         depth_fraction / depth_range を Pseudo2DSectionBuilder.build に直接渡すため、
         independent モードでは rayleigh_vs_inversion_1d を per-CMP ループした後に
@@ -1529,7 +2582,7 @@ class RayleighInversion(PlotterWrapperMixin):
             )
 
         results: List[RayleighInversionResult] = []
-        for x, pick, init_m in zip(cmp_x_list, picks_list, init_models):
+        for _i, (x, pick, init_m) in enumerate(zip(cmp_x_list, picks_list, init_models)):
             r = self.rayleigh_vs_inversion_1d(
                 target=x,
                 picked=pick,
@@ -1540,6 +2593,7 @@ class RayleighInversion(PlotterWrapperMixin):
                 **engine_opts,
             )
             results.append(r)
+            notify(progress, "inversion", _i + 1, len(cmp_x_list))
 
         return Pseudo2DSectionBuilder.build(
             cmpx=np.asarray(cmp_x_list, dtype=float),

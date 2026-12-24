@@ -4,7 +4,9 @@ A windowed (frozen) build has no console: anything that only reaches stdout
 or stderr is lost on a user's machine. :func:`install` routes it all into a
 rotating log file instead:
 
-* Python ``logging`` (root logger, INFO and above) and ``warnings``
+* Python ``logging`` (root logger, INFO and above) and ``warnings``;
+  WARNING and above are also echoed to stderr when there is one (a source
+  checkout run from a terminal), so the user sees them without the file
 * unhandled exceptions — ``sys.excepthook`` for the GUI thread (including
   exceptions raised inside Qt slots) and ``threading.excepthook`` for worker
   threads. The app keeps running; a notifier (the main window's status bar)
@@ -98,6 +100,12 @@ def install(log_dir: Path | None = None, *, enable_faulthandler: bool = True) ->
     root = logging.getLogger()
     _state.update(path=path, handler=handler, root_level=root.level)
     root.addHandler(handler)
+    if sys.stderr is not None:  # a windowed frozen build has no stderr
+        echo = logging.StreamHandler(sys.stderr)
+        echo.setFormatter(logging.Formatter("[%(levelname)s] %(name)s: %(message)s"))
+        echo.setLevel(logging.WARNING)
+        root.addHandler(echo)
+        _state["stderr_handler"] = echo
     if root.level == logging.NOTSET or root.level > logging.INFO:
         root.setLevel(logging.INFO)
     logging.captureWarnings(True)
@@ -137,6 +145,8 @@ def uninstall() -> None:
     logging.captureWarnings(False)
     root = logging.getLogger()
     root.removeHandler(_state["handler"])
+    if "stderr_handler" in _state:
+        root.removeHandler(_state["stderr_handler"])
     root.setLevel(_state["root_level"])
     _state["handler"].close()
     _state.clear()

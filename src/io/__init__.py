@@ -3,7 +3,7 @@
 This package is introduced as the canonical home for orchestration
 entry points that combine immutable raw sources (``.sg2`` files) with
 derived sidecar metadata (``.json`` files) and derived cached
-snapshots (``.npz`` files). See ``private/docs/ai_refactor.md`` §3
+snapshots (``.npz`` files). See ``rules/ai_refactor.md`` §3
 and §4 for the layered responsibility model.
 
 Contents:

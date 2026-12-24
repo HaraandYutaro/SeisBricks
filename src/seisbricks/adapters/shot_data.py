@@ -11,7 +11,7 @@ Two refs, both satisfying ``core/model/shot_data.py``'s Protocol:
   ``adapters/geometry_bridge.py`` (prompt3.md タスク3: "読み込みは
   prompt2 の adapters/ 経由"). ``geometry`` is ``None`` when neither
   ``x_distance`` nor ``distance`` is available
-  (docs/ui/sensor_geometry_schema.md §2 "どちらも無い").
+  (specs/ui/sensor_geometry_schema.md §2 "どちらも無い").
 
 Both live in ``adapters/`` rather than ``core/`` because loading is exactly
 the boundary that touches the existing ``src/`` tree: ``SingleProcesser``
@@ -48,7 +48,7 @@ class SyntheticShot:
 
     Attribute names are the existing ones on purpose
     (``y`` / ``analysis_y`` / ``fs`` / ``interval`` / ``distance`` /
-    ``source_x`` / ``name``), so ``app/waveform_frame.py`` and
+    ``source`` / ``name``), so ``app/waveform_frame.py`` and
     ``adapters/synthetic_ops.py`` work on it unchanged.
     """
 
@@ -57,7 +57,7 @@ class SyntheticShot:
     fs: float = 10000.0
     interval: float = 0.25
     sensor1_x: float = 0.0
-    source_x: float | None = -0.125
+    source: float | None = -0.125
     distance: np.ndarray = field(default_factory=lambda: np.zeros(0))
     name: str = "synthetic"
     unit: str = "v"
@@ -75,7 +75,7 @@ def generate_synthetic_shot(
     fs: float = 10000.0,
     interval: float = 0.25,
     sensor1_x: float = 0.0,
-    source_x: float = -0.125,
+    source: float = -0.125,
     velocities: tuple[float, ...] = (450.0, 1100.0),
     peak_frequency: float = 220.0,
     noise: float = 0.02,
@@ -95,7 +95,7 @@ def generate_synthetic_shot(
             f"n_channels/n_samples must be >= 1 (got {n_channels}, {n_samples})"
         )
     distance = sensor1_x + interval * np.arange(n_channels, dtype=float)
-    offsets = np.abs(distance - source_x)
+    offsets = np.abs(distance - source)
     t = np.arange(n_samples, dtype=float) / fs
 
     values = np.zeros((n_channels, n_samples), dtype=float)
@@ -117,7 +117,7 @@ def generate_synthetic_shot(
         fs=fs,
         interval=interval,
         sensor1_x=sensor1_x,
-        source_x=source_x,
+        source=source,
         distance=distance,
         name=name,
     )
@@ -128,7 +128,7 @@ def synthetic_geometry(shot: SyntheticShot) -> SensorGeometry:
 
     ``horizontal="s"``: the generator only produces an along-line
     ``distance``, exactly like the real npz files
-    (docs/ui/sensor_geometry_schema.md §2 "npzから" — no ``x_distance``,
+    (specs/ui/sensor_geometry_schema.md §2 "npzから" — no ``x_distance``,
     so the arc-length branch), and §1 forbids passing one off as the other.
     """
     x_values = np.asarray(shot.distance, dtype=float)
@@ -145,7 +145,7 @@ def synthetic_geometry(shot: SyntheticShot) -> SensorGeometry:
             s=x_values.tolist(),
             labels=None,
         ),
-        source=Source(x=None, z=None, s=shot.source_x),
+        source=Source(x=None, z=None, s=shot.source),
         spacing=Spacing(sensor1_x=shot.sensor1_x, interval=shot.interval),
         provenance=Provenance(origin="manual", is_fallback=False, path=None),
     )

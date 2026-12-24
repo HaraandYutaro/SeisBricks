@@ -4,7 +4,7 @@ JSON sidecar I/O for normalized survey metadata.
 
 This module is the dedicated **JSON sidecar layer** introduced as
 Slice 3 of the SEG-2 / JSON sidecar input refactor (see
-``private/docs/ai_refactor.md`` §3 and §8). Its sole responsibility is
+``rules/ai_refactor.md`` §3 and §8). Its sole responsibility is
 to turn a :class:`~src.converter.datasheet_parser.NormalizedMetadata`
 into a human-readable JSON file on disk and back, with explicit schema
 versioning, atomic writes, and timestamped backups before overwrite.
@@ -37,21 +37,20 @@ Public entry points:
   the Excel datasheet on first load when it does not yet exist
   (idempotent; no-op if the sidecar is already present)
 
-JSON layout (schema version ``"1.0"``):
+JSON layout (schema version ``"1.1"``, written by :func:`save_sidecar`):
 
 .. code-block:: json
 
     {
-      "_schema_version": "1.0",
-      "_datasheet_path": "sample_data/datasheet/datasheet_example.xlsx",
+      "_schema_version": "1.1",
+      "_datasheet_path": "sample_data/datasheet/datasheet.xlsx",
       "_obs_id": "891",
       "metadata": {
         "obs_id": 891,
         "shot_method": "...",
         "condition": "...",
-        "excdistance": -0.075,
-        "source_x": -0.075,
-        "sensor1_x": 0.0,
+        "source": -0.075,
+        "sensor1": 0.0,
         "interval": 0.15,
         "num_sensor": 96,
         "x_chs_range": null,
@@ -61,14 +60,27 @@ JSON layout (schema version ``"1.0"``):
         "y_reverse": null,
         "z_reverse": null,
         "z_distance": [24.5308, 24.5477, ...],
-        "x_distance": [0.0, 0.149, ...]
+        "x_distance": [0.0, 0.149, ...],
+        "distance": null,
+        "source_x": null,
+        "source_z": null,
+        "unit": null,
+        "fs": null
       }
     }
 
 Field names inside ``"metadata"`` mirror the attribute names of
-:class:`NormalizedMetadata` exactly. ``z_distance`` and ``x_distance``
-are JSON arrays on disk and are restored to ``tuple[float, ...]`` on
-load so the round trip yields a value-equal :class:`NormalizedMetadata`.
+:class:`NormalizedMetadata`, except ``excdistance``, which is retired
+(``specs/data_params_mig/00_vocabulary.md`` §1.3) and never written. The
+per-channel arrays are JSON arrays (or ``null``) on disk and are
+restored to ``tuple[float, ...]`` on load so the round trip yields a
+value-equal :class:`NormalizedMetadata`.
+
+Schema ``"1.0"`` sidecars (``source_x`` / ``sensor1_x`` / ``excdistance``,
+mandatory ``z_distance`` / ``x_distance``) are still read: their
+``source_x`` is the datasheet's ``起振位置x`` column, i.e. the
+**arc-length** source position, so it is read as ``source`` and the new
+horizontal ``source_x`` stays ``None`` (user decision Q7, 2026-10-17).
 """
 
 from __future__ import annotations
@@ -88,6 +100,7 @@ from src.converter.datasheet_parser import (
     get_record,
     load_datasheet,
 )
+from src.io.params import MISSING_GEOMETRY_MESSAGE
 
 
 # ---------------------------------------------------------------------------
@@ -106,7 +119,11 @@ class NumSensorMismatchError(Exception):
     """
 
 
-_SCHEMA_VERSION_SUPPORTED: str = "1.0"
+#: Version written by :func:`save_sidecar`.
+_SCHEMA_VERSION_SUPPORTED: str = "1.1"
+#: Legacy version that is still read (see the module docstring).
+_SCHEMA_VERSION_LEGACY: str = "1.0"
+_SCHEMA_VERSIONS_READABLE = (_SCHEMA_VERSION_SUPPORTED, _SCHEMA_VERSION_LEGACY)
 
 _KEY_SCHEMA_VERSION: str = "_schema_version"
 _KEY_DATASHEET_PATH: str = "_datasheet_path"
@@ -120,21 +137,35 @@ _REQUIRED_TOP_LEVEL_KEYS = (
     _KEY_METADATA,
 )
 
-# Fields on NormalizedMetadata that need list <-> tuple conversion.
-_TUPLE_FIELDS = ("z_distance", "x_distance")
+# Per-channel fields on NormalizedMetadata that need list <-> tuple
+# conversion. Each may be ``null`` (sheet / row not given).
+_TUPLE_FIELDS = ("z_distance", "x_distance", "distance")
 
-# Optional tuple fields: same list<->tuple conversion as ``_TUPLE_FIELDS``
-# but the JSON key may be missing (older sidecars) or ``null``. Schema
-# stays at ``"1.0"`` because these are strictly additive — older readers
-# that don't know the key fall back to their existing derivation, and
-# newer readers tolerate sidecars that pre-date this field.
-_OPTIONAL_TUPLE_FIELDS = ("distance",)
-
-# Fields that must round-trip as float.
-_FLOAT_FIELDS = ("source_x", "sensor1_x", "interval")
+# Fields that must round-trip as float (``null`` allowed except for
+# ``_REQUIRED_VALUE_FIELDS``).
+_FLOAT_FIELDS = ("source", "sensor1", "interval", "source_x", "source_z", "fs")
 
 # Fields that must round-trip as int.
 _INT_FIELDS = ("num_sensor",)
+
+# Fields whose value must not be ``null``.
+_REQUIRED_VALUE_FIELDS = ("source", "num_sensor")
+
+# Retired field: read from legacy sidecars, never written.
+_RETIRED_FIELDS = ("excdistance",)
+
+# Schema "1.0": legacy key -> NormalizedMetadata field. ``source_x`` there
+# is the arc-length source position (the datasheet's 起振位置x column).
+_LEGACY_1_0_RENAMES = {"source_x": "source", "sensor1_x": "sensor1"}
+
+# Schema "1.0" metadata keys that must all be present (the "1.0" writer
+# always wrote them). ``distance`` was an additive optional key.
+_LEGACY_1_0_REQUIRED_KEYS = (
+    "obs_id", "shot_method", "condition", "excdistance", "source_x",
+    "sensor1_x", "interval", "num_sensor", "x_chs_range", "y_chs_range",
+    "z_chs_range", "x_reverse", "y_reverse", "z_reverse", "z_distance",
+    "x_distance",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -164,7 +195,7 @@ def save_sidecar(
         ``_datasheet_path`` field for auditability. Stored as ``str``.
     schema_version
         Top-level ``_schema_version`` value. Currently must equal
-        ``"1.0"``; any other value is rejected.
+        ``"1.1"``; any other value is rejected (``"1.0"`` is read-only).
     overwrite
         If ``False`` (default) and ``path`` already exists, raise
         :class:`FileExistsError`. If ``True``, the existing file is
@@ -256,11 +287,11 @@ def load_sidecar(path: Union[str, Path]) -> NormalizedMetadata:
         )
 
     schema_version = payload[_KEY_SCHEMA_VERSION]
-    if schema_version != _SCHEMA_VERSION_SUPPORTED:
+    if schema_version not in _SCHEMA_VERSIONS_READABLE:
         raise ValueError(
             f"Sidecar '{path}' has unsupported schema version "
             f"{schema_version!r}; this loader only supports "
-            f"{_SCHEMA_VERSION_SUPPORTED!r}."
+            f"{list(_SCHEMA_VERSIONS_READABLE)!r}."
         )
 
     md = payload[_KEY_METADATA]
@@ -270,6 +301,8 @@ def load_sidecar(path: Union[str, Path]) -> NormalizedMetadata:
             f"JSON object, got {type(md).__name__}."
         )
 
+    if schema_version == _SCHEMA_VERSION_LEGACY:
+        md = _upgrade_legacy_1_0(md, source_for_errors=path)
     return _dict_to_metadata(md, source_for_errors=path)
 
 
@@ -441,7 +474,7 @@ def ensure_sidecar_from_excel(
     2. Otherwise, ``datasheet_path`` and ``obs_id`` must both be
        supplied; load the datasheet, look up the record, optionally
        cross-check ``expected_num_sensor`` against the datasheet's
-       ``センサー数``, then atomically write the sidecar with
+       ``Num_sensor``, then atomically write the sidecar with
        ``overwrite=False`` so a concurrent writer cannot be clobbered.
 
     Parameters
@@ -493,11 +526,7 @@ def ensure_sidecar_from_excel(
     # (num_sensor * n_components), so the SEG-2 file must supply at
     # least that many channels. Compare the total-channel count — not
     # the per-component num_sensor — against the SEG-2 header.
-    total_channels = (
-        len(metadata.z_distance)
-        if len(metadata.z_distance) > 0
-        else metadata.num_sensor
-    )
+    total_channels = metadata.total_channels
     if (
         expected_num_sensor is not None
         and total_channels > expected_num_sensor
@@ -533,36 +562,59 @@ def ensure_sidecar_from_excel(
 def _metadata_to_dict(metadata: NormalizedMetadata) -> Mapping[str, Any]:
     """Convert a :class:`NormalizedMetadata` to a JSON-ready dict.
 
-    Tuple-typed fields are converted to ``list`` so the JSON output is
-    a plain JSON array. All other fields are passed through unchanged
-    (``json.dump`` handles ``int``, ``float``, ``str``, ``None``).
+    Tuple-typed fields are converted to ``list`` (or kept ``None``) so
+    the JSON output is a plain JSON array. Retired fields
+    (``excdistance``) are dropped. All other fields are passed through
+    unchanged (``json.dump`` handles ``int``, ``float``, ``str``,
+    ``None``).
     """
     out: dict = {}
     for f in fields(metadata):
+        if f.name in _RETIRED_FIELDS:
+            continue
         v = getattr(metadata, f.name)
         if f.name in _TUPLE_FIELDS:
-            out[f.name] = list(v)
-        elif f.name in _OPTIONAL_TUPLE_FIELDS:
             out[f.name] = list(v) if v is not None else None
         else:
             out[f.name] = v
     return out
 
 
+def _upgrade_legacy_1_0(
+    md: Mapping[str, Any], *, source_for_errors: Path
+) -> Mapping[str, Any]:
+    """Rewrite a schema ``"1.0"`` metadata dict into ``"1.1"`` field names.
+
+    ``"1.0"`` always carried the full field set, so its required keys are
+    checked here with the legacy names before renaming.
+    """
+    missing = [k for k in _LEGACY_1_0_REQUIRED_KEYS if k not in md]
+    if missing:
+        raise ValueError(
+            f"Sidecar '{source_for_errors}' '{_KEY_METADATA}' is "
+            f"missing required field(s): {missing}."
+        )
+    out = {_LEGACY_1_0_RENAMES.get(k, k): v for k, v in md.items()}
+    for f in fields(NormalizedMetadata):
+        out.setdefault(f.name, None)
+    return out
+
+
 def _dict_to_metadata(
     md: Mapping[str, Any], *, source_for_errors: Path
 ) -> NormalizedMetadata:
-    """Construct a :class:`NormalizedMetadata` from a parsed JSON dict.
+    """Construct a :class:`NormalizedMetadata` from a parsed ``"1.1"`` dict.
 
-    Missing fields, wrong container types for ``z_distance`` /
-    ``x_distance``, and non-numeric values for the float / int fields
-    all raise :class:`ValueError` with sidecar path and field name in
-    the message.
+    Missing fields, wrong container types for the per-channel arrays,
+    non-numeric values for the float / int fields, ``null`` for
+    ``source`` / ``num_sensor``, and missing receiver positions
+    (00_vocabulary.md §2 rule 3) all raise :class:`ValueError` with
+    sidecar path and field name in the message.
     """
     expected_field_names = [
         f.name
         for f in fields(NormalizedMetadata)
-        if f.name not in _OPTIONAL_TUPLE_FIELDS
+        if f.name not in _RETIRED_FIELDS
     ]
     missing = [n for n in expected_field_names if n not in md]
     if missing:
@@ -573,33 +625,21 @@ def _dict_to_metadata(
 
     kwargs: dict = {}
     for f in fields(NormalizedMetadata):
-        if f.name in _OPTIONAL_TUPLE_FIELDS:
-            v = md.get(f.name)
-            if v is None:
-                kwargs[f.name] = None
-                continue
-            if not isinstance(v, list):
+        v = md.get(f.name)
+        if v is None:
+            if f.name in _REQUIRED_VALUE_FIELDS:
                 raise ValueError(
                     f"Sidecar '{source_for_errors}' "
-                    f"'{_KEY_METADATA}.{f.name}' must be a JSON array "
-                    f"of numbers or null, got {type(v).__name__}."
+                    f"'{_KEY_METADATA}.{f.name}' must not be null."
                 )
-            try:
-                kwargs[f.name] = tuple(float(x) for x in v)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"Sidecar '{source_for_errors}' "
-                    f"'{_KEY_METADATA}.{f.name}' contains non-numeric "
-                    f"value(s) ({exc})."
-                ) from exc
+            kwargs[f.name] = None
             continue
-        v = md[f.name]
         if f.name in _TUPLE_FIELDS:
             if not isinstance(v, list):
                 raise ValueError(
                     f"Sidecar '{source_for_errors}' "
                     f"'{_KEY_METADATA}.{f.name}' must be a JSON array "
-                    f"of numbers, got {type(v).__name__}."
+                    f"of numbers or null, got {type(v).__name__}."
                 )
             try:
                 v = tuple(float(x) for x in v)
@@ -628,6 +668,14 @@ def _dict_to_metadata(
                     f"got {v!r} ({exc})."
                 ) from exc
         kwargs[f.name] = v
+
+    if not kwargs["distance"] and (
+        kwargs["interval"] is None or kwargs["sensor1"] is None
+    ):
+        raise ValueError(
+            f"Sidecar '{source_for_errors}' '{_KEY_METADATA}': "
+            f"{MISSING_GEOMETRY_MESSAGE}"
+        )
 
     return NormalizedMetadata(**kwargs)
 

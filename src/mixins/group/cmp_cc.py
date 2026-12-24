@@ -29,11 +29,12 @@ Phase 1 スコープ:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.fft import next_fast_len, rfft, irfft
 
+from src.mixins.group.progress import ProgressCallback, notify
 from src.plotting.wrapper import PlotterWrapperMixin
 
 
@@ -220,6 +221,34 @@ def filter_invalid_cc_traces(
     return g[valid_mask], o[valid_mask], fold_out, valid_mask
 
 
+def _row_l2_norm_scaled(spectra: np.ndarray) -> np.ndarray:
+    """
+    行ごとの L2 ノルム ``sqrt(Σ_f |S_f|²)`` を、入力の精度 (complex64 なら
+    float32) のままオーバーフロー / アンダーフローなしに計算する。
+
+    各行をその行の最大振幅 m で割ってから二乗和を取り、``m * sqrt(Σ (|S|/m)²)``
+    とする (LAPACK nrm2 と同じスケーリング)。二乗和の各項は 1 以下なので
+    float32 でも溢れない。作業配列は ``|S|`` の 1 枚だけで (in-place で二乗)、
+    float64 のコピーは作らない。
+
+    Parameters
+    ----------
+    spectra : np.ndarray, shape (n_rows, n_freq), complex
+
+    Returns
+    -------
+    np.ndarray, shape (n_rows, 1)
+        行ごとのノルム。全要素ゼロの行は 0。
+    """
+    amp = np.abs(spectra)
+    scale = amp.max(axis=1, keepdims=True)
+    safe = np.where(scale > 0, scale, 1).astype(amp.dtype)
+    amp /= safe
+    np.square(amp, out=amp)
+    norms = safe * np.sqrt(amp.sum(axis=1, keepdims=True))
+    return np.where(scale > 0, norms, 0).astype(amp.dtype)
+
+
 # =====================================================================
 # Internal accumulator (frequency-domain)
 # =====================================================================
@@ -366,10 +395,16 @@ class CmpCrossCorrelation(PlotterWrapperMixin):
         show: bool = False,
         save_name: str | None = None,
         plot_mode: str = "fill",
+        progress: Optional[ProgressCallback] = None,
         **kw,
     ) -> "CmpCcResult":
         """
         受振器ペアの相互相関から CMP-CC pseudo common-shot gather を構築する。
+
+        進捗通知: ``progress(phase, done, total, **info)`` を呼ぶ（既定 ``None`` では呼ばない）。
+        phase は ``"cmp_cc"``。ショットのループ先頭で ``(done=それまでに終えたショット数, total=ショット数)``、
+        ループ後に ``(n, n)``、ターゲット確定後に ``(n, n, n_targets=…)`` を通知する。
+
 
         Phase 1 では以下のみ対応:
             - orient="away_from_source"
@@ -501,6 +536,7 @@ class CmpCrossCorrelation(PlotterWrapperMixin):
         acc = _CcAccumulator()
 
         for shot_idx, sp in enumerate(datalist):
+            notify(progress, "cmp_cc", shot_idx, len(datalist))
             # トレース取得
             traces_raw, _ = sp.getax_analysis(axis)
             z_win = traces_raw[:, i0:i1].astype(np.float32)
@@ -555,9 +591,12 @@ class CmpCrossCorrelation(PlotterWrapperMixin):
 
                 # normalize="trace" の場合、各ペアスペクトラを unit L2 正規化
                 if normalize == "trace":
-                    norms = np.sqrt(
-                        np.sum(np.abs(spectra_chunk) ** 2, axis=1, keepdims=True)
-                    )
+                    # float32 のまま Σ|S|² を取ると、振幅の大きい入力 (24 bit
+                    # カウントの生データなど) で 3.4e38 を超えて inf になり、
+                    # そのペアがゼロとして黙ってスタックされていた。
+                    # 行ごとの最大値で割ってから二乗和を取り、float64 の
+                    # 一時配列を作らずにオーバーフロー / アンダーフローを避ける。
+                    norms = _row_l2_norm_scaled(spectra_chunk)
                     norms = np.where(norms > 0, norms, 1.0)
                     spectra_chunk = (spectra_chunk / norms).astype(np.complex64)
 
@@ -570,6 +609,8 @@ class CmpCrossCorrelation(PlotterWrapperMixin):
                     sub = spectra_chunk[mask]
                     key_tuple = (float(uk[0]), float(uk[1]))
                     acc.add(key_tuple, sub)
+
+        notify(progress, "cmp_cc", len(datalist), len(datalist))
 
         # --- スタック済み CC トレースを復元 ---
         acc_traces = acc.finalize(
@@ -630,6 +671,13 @@ class CmpCrossCorrelation(PlotterWrapperMixin):
             fold=fold_dict,
             interval=interval,
             meta=meta,
+        )
+        notify(
+            progress,
+            "cmp_cc",
+            len(datalist),
+            len(datalist),
+            n_targets=len(self.cmp_cc_targets),
         )
 
         # --- (オプション) promote_to_cmp ---
@@ -1126,9 +1174,8 @@ class CmpCrossCorrelation(PlotterWrapperMixin):
         SingleProcesser から震源位置を取得する。
         self.source を優先し、未設定なら self.source_x を代用 (警告は1回のみ)。
         """
-        from src.mixins.single.cmp_params import _is_unset
+        from src.io.params import resolve_source
 
-        source = getattr(sp, "source", None)
-        if _is_unset(source):
-            return float(sp.source_x)
-        return float(source)
+        # 代用の規則 (source が無ければ source_x を弧長として読む) は
+        # ``src/io/params.resolve_source`` が持つ (00_vocabulary.md §3)。
+        return resolve_source(sp)

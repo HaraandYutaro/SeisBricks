@@ -10,6 +10,8 @@ from typing import Any, Literal
 
 import numpy as np
 
+from src.io.params import _is_unset, is_provided
+from src.plotting._compat import _renamed_kwarg
 from src.plotting.backends.matplotlib_backend import MatplotlibPlotter
 from src.plotting.backends.plotly_backend import PlotlyPlotter
 from src.plotters import CmpPlotter, DispersionPlotter, Fft1dPlotter, FftTransfuncPlotter, FkPlotter, ManualPickPlotter, RayleighInversionPlotter, RayleighManualPickPlotter, SeismogramPlotter, SpectraPlotter
@@ -173,7 +175,7 @@ class PlotterWrapperMixin:
             clip=kw.get("agc_clip", 10) if agc else None,
         )
 
-        fs, dt, interval, source_x, distance = self._resolve_metadata()
+        fs, dt, interval, source, distance = self._resolve_metadata()
 
         # 時刻切り出し（ここで一元管理）
         n_samples = target_data.shape[1]
@@ -192,7 +194,7 @@ class PlotterWrapperMixin:
             t_sec=t_sec,
             interval=interval,
             distance=distance,
-            source_x=source_x,
+            source=source,
             spacing=spacing,
             fill=fill,
             agc=agc,
@@ -264,10 +266,12 @@ class PlotterWrapperMixin:
         save_name: str,
         interval: float,
         Num_sensor: int,
-        source_x: float,
-        sensor1_x: float,
-        d_maxdiff: float,
-        mode: str,
+        source: float | None = None,
+        sensor1_x: float | None = None,
+        d_maxdiff: float | None = None,
+        mode: str | None = None,
+        *,
+        source_x: float | None = None,   # 旧名 (DeprecationWarning)
         **kw,
     ):
         """
@@ -284,11 +288,12 @@ class PlotterWrapperMixin:
         _reject_legacy_save_kwargs(kw)
         save_name = _normalize_save_name(save_name)
 
+        source = _renamed_kwarg(source, source_x, old="source_x", new="source")
         nyquist_k = 1 / (2 * interval)
         if d_maxdiff is None:
             d = np.zeros(Num_sensor)
             for i in range(Num_sensor):
-                d[i] = np.abs(sensor1_x + i * interval - source_x)
+                d[i] = np.abs(sensor1_x + i * interval - source)
             d_maxdiff = np.max(d) - np.min(d)
 
         self._ensure_plotter()
@@ -769,9 +774,9 @@ class PlotterWrapperMixin:
         fs = getattr(self, "fs", 1.0)
         dt = 1.0 / fs
         interval = getattr(self, "interval", 1.0)
-        source_x = getattr(self, "source_x", None)
+        source = getattr(self, "source", None)
         distance = getattr(self, "distance", None)
-        return fs, dt, interval, source_x, distance
+        return fs, dt, interval, source, distance
 
     def _build_title(
         self,
@@ -863,25 +868,33 @@ class PlotterWrapperMixin:
                 if "interval" in file
                 else getattr(self, "interval", 1.0)
             )
-            self.source_x = (
-                file["source_x"]
-                if "source_x" in file
-                else getattr(self, "source_x", None)
-            )
             self.distance = (
                 file["distance"]
                 if "distance" in file
                 else getattr(self, "distance", None)
             )
+            # ``source`` (測線沿い弧長) と ``sensor1`` も写す。無いキーは
+            # 属性を作らない —— ``None`` を入れると npz へ array(None) として
+            # 焼き付く (00_vocabulary.md §2 規則 5)。``sensor1_x`` は
+            # ``sensor1`` へ改名済みなので旧キー名からも読む。
+            for key, legacy in (("source", "source_x"), ("sensor1", "sensor1_x")):
+                for name in (key, legacy):
+                    if name in file and not _is_unset(file[name]):
+                        setattr(self, key, file[name])
+                        break
 
     def _load_single_processer(self, sp):
         """SingleProcesser インスタンスからデータをコピーして self にセットする。"""
         self.name = sp.name
         self.fs = getattr(sp, "fs", 1.0)
         self.interval = getattr(sp, "interval", 1.0)
-        self.source_x = getattr(sp, "source_x", None)
-        self.sensor1_x = getattr(sp, "sensor1_x", None)
         self.Num_sensor = getattr(sp, "Num_sensor", 0)
+        # ``sensor1_x`` は ``sensor1`` へ改名された (00_vocabulary.md §1.3)。
+        # ``source`` (測線沿い弧長) も写す。与えられていないものは属性を
+        # 作らない (§2 規則 5 / None を npz へ焼き付けない)。
+        for key in ("source", "sensor1"):
+            if is_provided(sp, key):
+                setattr(self, key, getattr(sp, key))
 
         for ax in ("x", "y", "z"):
             setattr(self, f"analysis_{ax}", getattr(sp, f"analysis_{ax}", ""))

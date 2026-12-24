@@ -26,10 +26,11 @@ Two fallback strategies exist, both of them the mock's own words (p.72):
 
 from __future__ import annotations
 
+import logging
 import re
 import warnings
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Callable, Literal, Optional
 
 import numpy as np
 from pydantic import BaseModel, Field, model_validator
@@ -40,7 +41,10 @@ from src.seisbricks.core.ops.group_registry import (
     StageSpec,
 )
 from src.seisbricks.core.ops.ports import DataType, FallbackSpec, PortSpec
+from src.seisbricks.core.ops.run_events import PhaseEvent, PhaseSpec
 from src.seisbricks.edition import register_extra_group_ops
+
+logger = logging.getLogger(__name__)
 
 
 HOMOGENEOUS = FallbackSpec(
@@ -136,11 +140,12 @@ class SurfaceWaveInversionParams(BaseModel):
 
     ``df`` / ``dc`` / ``picking_mode`` / ``cmp_mode`` は
     「advanced にも載せません。ユーザーには触らせない引数です」(p.1)。
-    とくに ``picking_mode`` は ``Literal["auto"]`` で**型ごと固定**する:
-    ``"manual"`` を渡すと mixin が ``plt.show(block=True)`` の matplotlib
-    GUI を Qt のイベントループの中で開いてしまう
-    (``ui/output/pick_dialog.py`` 冒頭と同じ理由)。手動ピッキングは
-    Qt 側に別途作る。
+    ``picking_mode`` は ``recommended`` / ``ridge`` / ``ridge_cmp`` / ``auto``
+    の 4 値で、新しいブロックの既定は ``recommended``。保存済みの ``auto`` は
+    従来の最大振幅ピックとして再現する。``"manual"`` は型で拒否する:
+    渡すと mixin が ``plt.show(block=True)`` の matplotlib GUI を Qt の
+    イベントループの中で開いてしまう (``ui/output/pick_dialog.py`` 冒頭と
+    同じ理由)。手動ピッキングは Qt 側に別途作る。
 
     Rayleigh (``axis='z'``) / Love (``axis='y'``) は plan40 で
     ``Surface Wave Inversion`` 1 本に統合された。``axis`` は基本欄の
@@ -162,9 +167,13 @@ class SurfaceWaveInversionParams(BaseModel):
     depth_factor: float = Field(
         default=2.5, description="波長から深度への換算係数 (z = (c/f)/係数)"
     )
-    method: Literal["wavelength", "haskell"] = Field(
-        default="wavelength",
-        description="断面の作り方。wavelength は逆解析を行わず必ず読める断面を出す",
+    method: Literal["recommended", "wavelength", "haskell"] = Field(
+        default="recommended",
+        description=(
+            "断面の作り方。recommended はレポート p83 の推奨手順 (側方不均質の判定に"
+            "応じた横方向拘束逆解析、波長–深度変換を併記)、wavelength は逆解析を行わず"
+            "必ず読める断面、haskell は CMP ごとの独立 1D 逆解析"
+        ),
     )
     forward: Literal["thomson_haskell", "toy"] = Field(
         default="thomson_haskell",
@@ -188,8 +197,20 @@ class SurfaceWaveInversionParams(BaseModel):
     # -- 非表示 (フォームには出さないが params には残す) ----------------
     df: float = Field(default=0.1, description="分散画像の周波数刻み [Hz]")
     dc: float = Field(default=1.0, description="分散画像の位相速度刻み [m/s]")
-    picking_mode: Literal["auto"] = Field(
-        default="auto", description="分散ピッキング法 (UI からは auto 固定)"
+    picking_mode: Literal["recommended", "ridge", "ridge_cmp", "auto"] = Field(
+        default="recommended",
+        description=(
+            "分散ピッキング法 (UI からは変えない。保存済みの auto は従来の最大振幅"
+            "ピックとして再現)"
+        ),
+    )
+    basement_vs: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        description=(
+            "基盤 Vs [m/s] (空欄＝分散像から自動で概算。概算は側方不均質の判定にだけ"
+            "使い、基盤 Vs の推定値ではない)"
+        ),
     )
     cmp_mode: Literal["cmp_cc"] = Field(
         default="cmp_cc", description="分散解析に使う gather (UI からは CMP-CC 固定)"
@@ -241,6 +262,118 @@ RayleighInversionParams = SurfaceWaveInversionParams
 # ---------------------------------------------------------------- ops
 
 
+def _inversion_label(method: Any, mode: Any) -> str:
+    """逆解析の段階行に出す手法名 (plan53 D-23)。ピッキング方式は出さない。"""
+    if method == "wavelength":
+        return "波長-深度変換"
+    names = {
+        "independent": "Haskell・独立 1D",
+        "lci": "Haskell・LCI",
+        "lci_damped": "Haskell・減衰 LCI",
+    }
+    return names.get(str(mode), f"Haskell・{mode}")
+
+
+def _translate_progress(
+    phase: str,
+    done: int,
+    total: int,
+    info: dict[str, Any],
+    *,
+    manual_count: int,
+    drop_inversion: bool,
+) -> PhaseEvent | None:
+    """ライブラリの ``progress(phase, done, total, **info)`` を ``PhaseEvent`` に直す。"""
+    if phase == "cmp_cc":
+        summary: tuple[str, ...] = ()
+        if info.get("n_targets") is not None:
+            summary = (f"→ CMP-CC ターゲット {int(info['n_targets'])} 点",)
+        return PhaseEvent(done=done, total=total, key="cmp_cc", summary=summary)
+    if phase == "picking":
+        qc_passed = info.get("qc_passed")
+        n_targets = info.get("n_targets")
+        postfix = ""
+        if qc_passed is not None and done < total:
+            postfix = f"QC通過 {int(qc_passed)}"
+        summary = ()
+        if qc_passed is not None and n_targets is not None:
+            lines = [f"→ QC 通過 {int(qc_passed)} / {int(n_targets)}"]
+            if manual_count > 0:
+                lines.append(f"→ 手動ピック {int(manual_count)} ターゲットを反映")
+            summary = tuple(lines)
+        return PhaseEvent(
+            done=done, total=total, key="picking", postfix=postfix, summary=summary
+        )
+    if phase == "inversion":
+        if drop_inversion:
+            return None
+        title = None
+        if info.get("method") is not None:
+            title = f"逆解析（{_inversion_label(info['method'], info.get('mode'))}）"
+        return PhaseEvent(done=done, total=total, key="inversion", title=title)
+    return None
+
+
+def mixin_progress(
+    ctx: GroupContext,
+    *,
+    axis: str = "z",
+    manual_count: int = 0,
+    drop_inversion: bool = False,
+) -> Callable[..., None]:
+    """ライブラリの ``progress`` 通知を ``ctx.report_event`` へ送る callback を作る (plan53 D-23)。
+
+    ``ctx.report_event`` が None なら何もしない callback を返す。callback の
+    中の例外は ``logger.exception`` に出すだけで、解析を止めない。
+    ``axis`` は受け取るだけで使わない (Love 波かどうかは ``drop_inversion``
+    で渡る)。
+    """
+    report = getattr(ctx, "report_event", None)
+    if report is None:
+        return lambda phase, done, total, **info: None
+
+    def _progress(phase: str, done: int, total: int, **info: Any) -> None:
+        try:
+            event = _translate_progress(
+                phase,
+                int(done),
+                int(total),
+                info,
+                manual_count=manual_count,
+                drop_inversion=drop_inversion,
+            )
+            if event is not None:
+                report(event)
+        except Exception:  # noqa: BLE001 - ログの失敗で解析を止めない
+            logger.exception("実行ログへの進捗通知に失敗しました (phase=%s)", phase)
+
+    return _progress
+
+
+def _love_progress(ctx: GroupContext) -> Callable[..., None]:
+    """``love_vs_inversion_profile`` の通知を、逆解析の段階 (題名 Love 波 PSO) に送る。"""
+    report = getattr(ctx, "report_event", None)
+    if report is None:
+        return lambda phase, done, total, **info: None
+
+    def _progress(phase: str, done: int, total: int, **info: Any) -> None:
+        if phase != "inversion":
+            return
+        try:
+            report(
+                PhaseEvent(
+                    done=int(done),
+                    total=int(total),
+                    key="inversion",
+                    title="逆解析（Love 波 PSO）",
+                )
+            )
+        except Exception:  # noqa: BLE001 - ログの失敗で解析を止めない
+            logger.exception("実行ログへの進捗通知に失敗しました (phase=%s)", phase)
+
+    return _progress
+
+
 class _MixinGroupOp:
     """A Group tool that forwards to one ``GroupProcesser`` method.
 
@@ -262,6 +395,7 @@ class _MixinGroupOp:
         input_ports: dict[str, PortSpec],
         output_type: DataType,
         stages: tuple[StageSpec, ...] | None = None,
+        log_phases: tuple[PhaseSpec, ...] = (),
     ) -> None:
         self.op_id = op_id
         self.display_name = display_name
@@ -272,12 +406,17 @@ class _MixinGroupOp:
         self.stages = stages or (
             StageSpec(id="run", op_id=method, display_name=display_name),
         )
+        self._log_phases = tuple(log_phases)
+
+    def log_phases(self) -> tuple[PhaseSpec, ...]:
+        """実行ログの段階の宣言 (plan53 D-22)。空なら stage ごとの既定の段階になる。"""
+        return self._log_phases
 
     def build_processor(self, ctx: GroupContext) -> Any:
         """``GroupProcesser`` over this group's chain-output shots.
 
         Built from the *chain outputs*, not the raw refs
-        (docs/ui/sensor_geometry_schema.md §4: ジオメトリはチェーン途中で
+        (specs/ui/sensor_geometry_schema.md §4: ジオメトリはチェーン途中で
         変わる)。``GroupProcesser.__init__`` re-checks fs consistency and
         raises on a mismatch; the controller has already ruled that out via
         ``check_group_precondition``, so a raise here is a genuine bug and
@@ -297,7 +436,12 @@ class _MixinGroupOp:
     ) -> Any:
         processor = self.build_processor(ctx)
         method = getattr(processor, self.method)
-        return method(**self.call_kwargs(params, ctx))
+        kwargs = self.call_kwargs(params, ctx)
+        if self.method == "cmp_cc" and ctx.report_event is not None:
+            # progress は call_kwargs に入れない (既存テストが戻り値を比べる)。
+            # 聞き手がいないときは従来どおり渡さない。
+            kwargs["progress"] = mixin_progress(ctx)
+        return method(**kwargs)
 
     def call_kwargs(self, params: BaseModel, ctx: GroupContext) -> dict[str, Any]:
         return {"axis": getattr(params, "axis", "z"), "show": False}
@@ -623,6 +767,20 @@ class SurfaceWaveRunResult:
     vs_ratio: float = 0.92
     """1D プレビュー写像 ``Vs = c / vs_ratio``。Rayleigh=0.92、Love=1.0 (plan40 §13 U2)。"""
 
+    wavelength_section: Any = None
+    """I-A (波長–深度変換断面)。推奨手順で逆解析の断面と併記する。無ければ ``None``。"""
+
+    picking_diagnosis: Any = None
+    """ピッキングの診断情報 (型、該当 CMP、``message_ja`` など)。無ければ ``None``。"""
+
+    rms_summary: Any = None
+    """残差 RMS の要約 ``{"cmp_x", "rms", "median", "max"}`` [m/s]。無ければ ``None``。"""
+
+    theory_curves: Any = None
+    """(K,) 逆解析モデルの理論分散曲線。``cmp_x`` と並列で、各要素は
+    ``{"f", "c", "converged"}`` か ``None``。1 本も無ければ全体が ``None``
+    (:func:`_theory_curves`)。"""
+
 
 RayleighRunResult = SurfaceWaveRunResult
 
@@ -663,9 +821,10 @@ def collect_surface_wave_result(
         )
         lanes = {name: values[:k] for name, values in lanes.items()}
 
+    cmp_x = np.asarray(lanes["cmp_x"], dtype=float)
     return SurfaceWaveRunResult(
         section=intermediate.get("section"),
-        cmp_x=np.asarray(lanes["cmp_x"], dtype=float),
+        cmp_x=cmp_x,
         picks=lanes["picks"],
         qc=lanes["qc"],
         res_maps=lanes["res_maps"],
@@ -682,10 +841,96 @@ def collect_surface_wave_result(
         ),
         wave=wave,
         vs_ratio=vs_ratio,
+        wavelength_section=intermediate.get("wavelength_section"),
+        picking_diagnosis=intermediate.get("picking_diagnosis"),
+        rms_summary=intermediate.get("rms_summary"),
+        theory_curves=_theory_curves(intermediate, cmp_x, lanes["picks"]),
     )
 
 
 collect_rayleigh_result = collect_surface_wave_result
+
+
+def _per_cmp_results(
+    intermediate: dict[str, Any],
+) -> tuple[np.ndarray, list[Any]] | None:
+    """逆解析結果を ``(CMP 位置, CMP ごとの結果)`` に開く。**duck typing のみ**。
+
+    ``result`` (Love と手動ピック後の組み直しでは差し替え済み) を優先し、
+    無ければ ``section`` を見る。型ごとの開き方は mixin の
+    ``_run_with_dispersion_fit_plot`` と同じ:
+
+    * ``Pseudo2DVsSection`` : ``cmpx`` / ``percmpresults``;
+    * ``LCIProfileResult``  : ``per_cmp_results`` を ``intermediate["cmp_x"]`` 順で;
+    * ``RayleighInversionResult`` : 単一 CMP (``cmp_x[0]``)。
+    """
+    result = intermediate.get("result")
+    if result is None:
+        result = intermediate.get("section")
+    if result is None:
+        return None
+    if hasattr(result, "percmpresults") and hasattr(result, "cmpx"):
+        return np.asarray(result.cmpx, dtype=float).ravel(), list(result.percmpresults)
+    raw_x = np.asarray(intermediate.get("cmp_x") or [], dtype=float).ravel()
+    if hasattr(result, "per_cmp_results"):
+        results = list(result.per_cmp_results)
+        n = min(raw_x.size, len(results))
+        return raw_x[:n], results[:n]
+    if hasattr(result, "predicted_c") and raw_x.size:
+        return raw_x[:1], [result]
+    return None
+
+
+def _theory_curves(
+    intermediate: dict[str, Any], cmp_x: np.ndarray, picks: list[Any]
+) -> list[Any] | None:
+    """``cmp_x`` と並列の理論分散曲線 ``{"f", "c", "converged"}``。
+
+    ``predicted_c`` はピック済み曲線の周波数点で計算された値なので、
+    ``f`` は同じ CMP のピックから取る (mixin の ``_run_with_dispersion_fit_plot``
+    と同じ対応)。``method="wavelength"`` の合成結果 (``metadata["synthetic"]``)
+    は ``predicted_c`` が観測曲線そのものなので理論曲線にしない ——「完璧に
+    合っている」という誤読を招く。収束しなかった CMP も描く: 断面は
+    best-rms のモデルで描かれており、そのモデルの曲線である。
+    """
+    opened = _per_cmp_results(intermediate)
+    if opened is None:
+        return None
+    result_x, results = opened
+    if result_x.size == 0:
+        return None
+    curves: list[Any] = []
+    for x, pick in zip(cmp_x, picks):
+        nearest = int(np.argmin(np.abs(result_x - float(x))))
+        if not np.isclose(result_x[nearest], float(x), rtol=1e-9, atol=1e-6):
+            curves.append(None)
+            continue
+        curves.append(_theory_curve(results[nearest], pick))
+    return curves if any(curve is not None for curve in curves) else None
+
+
+def _theory_curve(result: Any, pick: Any) -> dict[str, Any] | None:
+    if result is None or pick is None:
+        return None
+    metadata = getattr(result, "metadata", None)
+    if isinstance(metadata, dict) and metadata.get("synthetic"):
+        return None
+    predicted = getattr(result, "predicted_c", None)
+    f = getattr(pick, "f", None)
+    if predicted is None or f is None:
+        return None
+    c = np.asarray(predicted, dtype=float).ravel()
+    f = np.asarray(f, dtype=float).ravel()
+    if c.size == 0 or c.shape != f.shape:
+        return None
+    ok = np.isfinite(f) & np.isfinite(c)
+    if not np.any(ok):
+        return None
+    return {
+        "f": f[ok],
+        "c": c[ok],
+        "converged": bool(getattr(result, "converged", False)),
+    }
 
 
 _DEPTH_RANGE_MARK = "does not overlap the depth range"
@@ -858,6 +1103,18 @@ class SurfaceWaveInversionOp(_MixinGroupOp):
                     display_name="Dispersion Picking",
                 ),
             ),
+            log_phases=(
+                PhaseSpec("cmp_cc", "CMP-CC 重合", self.CMP_CC_STAGE, "CMP-CC 重合"),
+                PhaseSpec(
+                    "picking",
+                    "分散曲線ピッキング",
+                    self.DISPERSION_PICKING_STAGE,
+                    "ピッキング",
+                ),
+                PhaseSpec(
+                    "inversion", "逆解析", self.DISPERSION_PICKING_STAGE, "逆解析"
+                ),
+            ),
         )
 
     # -- 差分再計算の単位 (確認事項(1)) ---------------------------------
@@ -923,16 +1180,27 @@ class SurfaceWaveInversionOp(_MixinGroupOp):
             # prompt21 / prompt23 が要る材料は中間結果にしか無い。
             "return_intermediate": True,
         }
-        if params.method == "haskell":
+        if params.basement_vs is not None:
+            kwargs["basement_vs"] = float(params.basement_vs)
+        if params.method == "recommended":
+            # 推奨手順は mixin の haskell 経路 + mode="auto" (判定に応じた I-C)。
+            kwargs["method"] = "haskell"
+            kwargs["mode"] = "auto"
+            kwargs["forward"] = "thomson_haskell"
+            kwargs["n_layers"] = int(params.n_layers)
+        elif params.method == "haskell":
             kwargs["forward"] = params.forward
             kwargs["engine"] = params.engine
             kwargs["n_layers"] = int(params.n_layers)
+            # mixin の既定が "auto" になったので、独立 1D の意味を保つ。
+            kwargs["mode"] = "independent"
         if str(params.axis) == "y":
             # Love 分岐: mixin にはピッキングまでを走らせ、断面は捨てる (plan40 §5.2)。
             kwargs["method"] = "wavelength"
             kwargs.pop("forward", None)
             kwargs.pop("engine", None)
             kwargs.pop("n_layers", None)
+            kwargs.pop("mode", None)
         return kwargs
 
     def run_stage(
@@ -957,7 +1225,11 @@ class SurfaceWaveInversionOp(_MixinGroupOp):
         matplotlib で、Qt のイベントループの中で開いてはいけない。
         """
         processor = self.build_processor(ctx)
-        processor.cmp_cc(axis=params.axis, show=False)
+        cc_kwargs: dict[str, Any] = {"axis": params.axis, "show": False}
+        if ctx.report_event is not None:
+            # 聞き手がいないときは従来どおり progress を渡さない。
+            cc_kwargs["progress"] = mixin_progress(ctx)
+        processor.cmp_cc(**cc_kwargs)
         return collect_cmp_cc(processor, axis=params.axis)
 
     def _dispersion_picking(
@@ -984,10 +1256,20 @@ class SurfaceWaveInversionOp(_MixinGroupOp):
         processor = self.build_processor(ctx)
         if isinstance(upstream, CmpCcResult):
             apply_cmp_cc(processor, upstream)
-        try:
-            intermediate = getattr(processor, self.method)(
-                **self.call_kwargs(params, ctx)
+        kwargs = self.call_kwargs(params, ctx)
+        picks_override = self._picks_override_for_mixin(params, ctx)
+        if picks_override:
+            kwargs["picks_override"] = picks_override
+        # progress は call_kwargs に入れない (D-22)。ここで別に渡す。
+        if ctx.report_event is not None:
+            kwargs["progress"] = mixin_progress(
+                ctx,
+                axis=str(params.axis),
+                manual_count=self._manual_pick_count(ctx),
+                drop_inversion=(str(params.axis) == "y"),
             )
+        try:
+            intermediate = getattr(processor, self.method)(**kwargs)
         except ValueError as error:
             translated = _translate_depth_range_error(error, float(params.max_depth))
             if translated is error:
@@ -995,7 +1277,10 @@ class SurfaceWaveInversionOp(_MixinGroupOp):
             raise translated from error
         intermediate = self._apply_manual_picks(intermediate, params, ctx)
         if str(params.axis) == "y":
-            intermediate = self._love_section(intermediate, params, processor)
+            intermediate = self._love_section(
+                intermediate, params, processor, ctx=ctx
+            )
+            intermediate = self._love_wavelength_section(intermediate, params)
             return collect_surface_wave_result(
                 intermediate,
                 params=params,
@@ -1012,7 +1297,11 @@ class SurfaceWaveInversionOp(_MixinGroupOp):
         )
 
     def _love_section(
-        self, intermediate: dict[str, Any], params: BaseModel, processor: Any
+        self,
+        intermediate: dict[str, Any],
+        params: BaseModel,
+        processor: Any,
+        ctx: GroupContext | None = None,
     ) -> dict[str, Any]:
         """Rayleigh の波長-深度断面を Love の PSO 断面で差し替える。
 
@@ -1033,6 +1322,9 @@ class SurfaceWaveInversionOp(_MixinGroupOp):
                 "Love 波逆解析に渡せる分散曲線がありません。"
                 "分散ピッキングの QC をすべて通らなかった可能性があります。"
             )
+        love_kwargs: dict[str, Any] = {}
+        if ctx is not None and ctx.report_event is not None:
+            love_kwargs["progress"] = _love_progress(ctx)
         section = processor.love_vs_inversion_profile(
             cmp_x,
             picks,
@@ -1042,10 +1334,32 @@ class SurfaceWaveInversionOp(_MixinGroupOp):
             maxdepthfactor=float(params.depth_factor),
             n_runs=int(params.love_pso_n_runs),
             max_iter=int(params.love_pso_max_iter),
+            **love_kwargs,
         )
         edited = dict(intermediate)
         edited["section"] = section
         edited["result"] = section
+        return edited
+
+    def _love_wavelength_section(
+        self, intermediate: dict[str, Any], params: BaseModel
+    ) -> dict[str, Any]:
+        """Love の I-A (``vs_ratio=1.0``) と、未検証の注記つき診断情報を足す (D-21、RK-8)。
+
+        mixin の診断情報 dict は書き換えず、複製の ``message_ja`` に注記を足す。
+        """
+        edited = dict(intermediate)
+        cmp_x = np.asarray(intermediate.get("cmp_x") or [], dtype=float)
+        picks = list(intermediate.get("picks") or [])
+        if cmp_x.size and len(picks) == cmp_x.size:
+            edited["wavelength_section"] = self._rebuild_wavelength_section(
+                params, cmp_x, picks, vs_ratio=1.0
+            )
+        diagnosis = intermediate.get("picking_diagnosis")
+        if isinstance(diagnosis, dict):
+            note = dict(diagnosis)
+            note["message_ja"] = f"{diagnosis.get('message_ja', '')}（Love 波では未検証）"
+            edited["picking_diagnosis"] = note
         return edited
 
     @staticmethod
@@ -1058,6 +1372,63 @@ class SurfaceWaveInversionOp(_MixinGroupOp):
         if str(getattr(params, "axis", "z")) == "y":
             return "wavelength"
         return str(getattr(params, "method", "wavelength"))
+
+    def _picks_override_for_mixin(
+        self, params: BaseModel, ctx: GroupContext
+    ) -> dict[float, dict[str, Any]] | None:
+        """wavelength 以外の method で、検証を通した手動ピックを mixin 用に返す (D-26)。
+
+        読み方と検証は :meth:`_apply_manual_picks` と同じ (2 点以上・f/c 同長)。
+        wavelength のときは ``None`` (従来どおり後から差し替える)。
+        """
+        if self._effective_method(params) == "wavelength":
+            return None
+        overrides = ctx.stage_overrides.get(self.DISPERSION_PICKING_STAGE, {})
+        patch = overrides.get(ctx.group_lane_id)
+        if not isinstance(patch, dict):
+            return None
+        curves = patch.get("picks") or {}
+        if not isinstance(curves, dict):
+            return None
+        valid: dict[float, dict[str, Any]] = {}
+        for key, curve in curves.items():
+            if not isinstance(curve, dict):
+                continue
+            f = np.asarray(curve.get("f", []), dtype=float).ravel()
+            c = np.asarray(curve.get("c", []), dtype=float).ravel()
+            if f.size < 2 or f.shape != c.shape:
+                warnings.warn(
+                    f"target {key}: 手動ピックは 2 点以上・f/c 同長である"
+                    "必要があります。適用をスキップしました。",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
+            valid[float(key)] = {"f": f.tolist(), "c": c.tolist()}
+        return valid or None
+
+    def _manual_pick_count(self, ctx: GroupContext) -> int:
+        """検証を通る手動ピックの曲線数 (実行ログの要約用。method によらず数える)。
+
+        検証は :meth:`_picks_override_for_mixin` と同じ (2 点以上・f/c 同長)。
+        こちらは数えるだけで、警告は出さない。
+        """
+        overrides = ctx.stage_overrides.get(self.DISPERSION_PICKING_STAGE, {})
+        patch = overrides.get(ctx.group_lane_id)
+        if not isinstance(patch, dict):
+            return 0
+        curves = patch.get("picks") or {}
+        if not isinstance(curves, dict):
+            return 0
+        count = 0
+        for curve in curves.values():
+            if not isinstance(curve, dict):
+                continue
+            f = np.asarray(curve.get("f", []), dtype=float).ravel()
+            c = np.asarray(curve.get("c", []), dtype=float).ravel()
+            if f.size >= 2 and f.shape == c.shape:
+                count += 1
+        return count
 
     # -- マニュアルピックの反映 (prompt23a タスク4) -------------------------
     def _apply_manual_picks(
@@ -1080,11 +1451,13 @@ class SurfaceWaveInversionOp(_MixinGroupOp):
         差し替えは ``picks`` だけでなく **断面にも効く**:
         ``method="wavelength"`` では mixin が内部で呼ぶのと同じ
         ``WavelengthDepthSectionBuilder.build()`` を組み直す
-        (:meth:`_rebuild_wavelength_section`)。``method="haskell"`` は
-        差し替えたピックでの**再逆解析**が要るため非対応 —— 黙って古い
-        断面を返すより、override 付きで走らせた時点で落とすほうが正直
-        (UI の既定は ``"wavelength"``)。
+        (:meth:`_rebuild_wavelength_section`)。``recommended`` / ``haskell``
+        は再逆解析が要るので、mixin を呼ぶ前に :meth:`_picks_override_for_mixin`
+        が ``picks_override`` として渡し (D-26)、ここでは何もしない。
         """
+        if self._effective_method(params) != "wavelength":
+            # recommended・haskell は picks_override として mixin に渡済み (D-26)。
+            return intermediate
         overrides = ctx.stage_overrides.get(self.DISPERSION_PICKING_STAGE, {})
         patch = overrides.get(ctx.group_lane_id)
         if not isinstance(patch, dict):
@@ -1125,19 +1498,17 @@ class SurfaceWaveInversionOp(_MixinGroupOp):
             return intermediate
         edited["picks"] = picks
 
-        if self._effective_method(params) != "wavelength":
-            raise NotImplementedError(
-                "手動ピックの反映は method='wavelength' のみ対応しています "
-                f"(method={params.method!r})。"
-                "差し替えたピックでの再逆解析はまだ実装されていません。"
-            )
         edited["section"] = self._rebuild_wavelength_section(params, cmp_x, picks)
         if edited.get("result") is intermediate.get("section"):
             edited["result"] = edited["section"]
         return edited
 
     def _rebuild_wavelength_section(
-        self, params: BaseModel, cmp_x: np.ndarray, picks: list[Any]
+        self,
+        params: BaseModel,
+        cmp_x: np.ndarray,
+        picks: list[Any],
+        vs_ratio: float = 0.92,
     ) -> Any:
         """差し替え後のピックで wavelength 断面を組み直す。
 
@@ -1163,6 +1534,7 @@ class SurfaceWaveInversionOp(_MixinGroupOp):
                 depth_factor=float(params.depth_factor),
                 n_depth=_mixin_default_n_layers(),
                 depth_range=np.array([0.0, float(params.max_depth)], dtype=float),
+                vs_ratio=float(vs_ratio),
             )
         except ValueError as error:
             translated = _translate_depth_range_error(error, float(params.max_depth))
@@ -1199,6 +1571,7 @@ def _mixin_ops() -> list[_MixinGroupOp]:
                 )
             },
             output_type="cmp_gather",
+            log_phases=(PhaseSpec("cmp_cc", "CMP-CC 重合", "run", "CMP-CC 重合"),),
         ),
         SurfaceWaveInversionOp(),
     ]

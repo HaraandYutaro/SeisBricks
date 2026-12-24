@@ -9,7 +9,7 @@ Every op here follows the same three-step shape:
        content-addressed, so the very same object may be the cached
        upstream result for another lane's chain. A shallow copy would still
        share the ndarrays being mutated — see
-       ``docs/ui/sensor_geometry_schema.md`` and prompt2.md タスク6.
+       ``specs/ui/sensor_geometry_schema.md`` and prompt2.md タスク6.
     2. call the existing destructive method on the copy.
     3. return the copy.
 

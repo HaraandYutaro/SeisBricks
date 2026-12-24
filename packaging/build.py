@@ -122,7 +122,7 @@ def finish(artifact: Path, modules_json: Path | None, build_info_path: Path, bas
 
 
 def smoke(artifact: Path, basename: str, data: Path | None, expect: Path | None = None) -> None:
-    cmd = [sys.executable, REPO_ROOT / "tests" / "packaged" / "run_smoke.py", artifact,
+    cmd = [sys.executable, REPO_ROOT / "packaging" / "test" / "run_smoke.py", artifact,
            "--report", DIST / f"{basename}.smoke.json"]
     if data is not None:
         cmd += ["--data", data]

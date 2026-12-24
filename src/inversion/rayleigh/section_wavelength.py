@@ -42,7 +42,7 @@ Thomson-Haskell 経路 (disba + damped LSQ) は、
 References
 ----------
 係数 lambda/2 〜 lambda/3 の由来は Rix & Leipski (1991) / Tokimatsu (1995) と
-されるが、``library/refs`` に一次文献が未収録である
+されるが、文献集（refs）に一次文献が未収録である
 (``src/inversion/rayleigh/section.py`` の出典注記と同じ扱い)。
 c_R / Vs ≈ 0.92 は Poisson 比 0.25 の半無限弾性体の Rayleigh 方程式の解。
 """

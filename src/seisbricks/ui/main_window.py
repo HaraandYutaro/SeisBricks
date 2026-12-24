@@ -12,17 +12,22 @@ intent into Commands and engine runs; the View never edits the model.
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 import uuid
 from typing import Any, Literal, get_args, get_origin
 
-from PySide6.QtCore import Qt
+import psutil
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QCloseEvent, QIcon, QKeySequence
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFileDialog,
+    QLabel,
     QMainWindow,
     QMessageBox,
+    QSizePolicy,
     QSplitter,
     QStyle,
     QWidget,
@@ -54,7 +59,10 @@ from src.seisbricks.core.model.ids import BlockId, LaneId
 from src.seisbricks.core.ops.group_registry import GroupOpRegistry
 from src.seisbricks.core.ops.registry import OpRegistry
 from src.seisbricks.ui.controller import ControllerPreviewSource, StudioController
+from src.seisbricks.app.run_log import RunLog
+from src.seisbricks.core.ops.run_events import RunBegin, RunEnd
 from src.seisbricks.ui.docks.progress import ProgressDock, format_tqdm_line
+from src.seisbricks.ui.docks.run_log import RunLogDock
 from src.seisbricks.ui.grid_view.grid_stack_view import GridStackView
 from src.seisbricks.ui.group_controller import PICKING_EDITED_NOTE, GroupController
 from src.seisbricks.ui.output.dispersion_window import DispersionPickingWindow
@@ -76,6 +84,15 @@ from src.seisbricks.ui.palette.op_hints import DATA_AXIS_PRIORITY, hints_for
 from src.seisbricks.ui.recompute import DEFAULT_DEBOUNCE_MS, Runner
 
 WINDOW_TITLE = app_info.DISPLAY_NAME
+
+RESOURCE_MONITOR_INTERVAL_MS = 2000
+
+REJECTED_LIST_LIMIT = 10
+"""開けなかったファイルを通知の本文に並べる上限 (理由ごと)。残りは
+「…ほか N 件」とし、全件は詳細欄とログへ回す。本文を件数に比例させると、
+数千件で窓が画面を超え、閉じるボタンに手が届かなくなる。"""
+
+logger = logging.getLogger(__name__)
 
 GROUP_ERROR_TITLE = "Error"
 GROUP_ERROR_TEXT = "グループ化できませんでした"
@@ -186,6 +203,16 @@ class MainWindow(QMainWindow):
         self._analysis_progress_painted_at: float = 0.0
         """最後に ``repaint()`` した時刻 (再描画の間引き用。§5.3)。"""
 
+        # plan53: 実行ログのドック。信号との接続は group_controller 側 (T4)。
+        self.run_log = RunLog()
+        self.run_log_dock = RunLogDock(self)
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.run_log_dock)
+        self.run_log_dock.hide()
+        self.run_log_dock.clearRequested.connect(self._on_run_log_clear)
+        self._run_log_painted_at: float = 0.0
+        self._run_log_sized = False
+        """初回の ``resizeDocks`` を済ませたか。"""
+
         self._gather_windows: dict[tuple[str, str], GatherPreviewWindow] = {}
         """(block_id, stage_id) -> 開いている中間生成データのプレビュー窓。
 
@@ -231,13 +258,25 @@ class MainWindow(QMainWindow):
         recording callable; production keeps :meth:`_show_blocking_error`."""
 
         self.ask_sidecar_recovery = self._ask_sidecar_recovery
-        """Replaceable attribute: ``(title, text) -> "abort" | "regenerate"``.
+        """Replaceable attribute: ``(title, text, *, offer_all) -> str``。
 
-        壊れたサイドカー JSON をどうするか選ばせるモーダル。``QMessageBox``
-        はオフスクリーンでも event loop を回すので、**テストは差し替える**。"""
+        壊れたサイドカー JSON をどうするか選ばせるモーダル。返り値は
+        ``"abort"`` / ``"regenerate"``、``offer_all`` のとき「以降すべてに
+        適用」を選べば ``"abort_all"`` / ``"regenerate_all"``。
+        ``QMessageBox`` はオフスクリーンでも event loop を回すので、
+        **テストは差し替える**。"""
+
+        self.show_file_errors = self._show_file_errors
+        """Replaceable attribute: ``(title, summary, details) -> None``。
+
+        開けなかったファイルの通知。**モーダルにしない** —— 件数がいくら
+        多くても操作を止めない。テストは差し替える。"""
+
+        self._file_error_box: QMessageBox | None = None
 
         self._build_actions()
         self._build_toolbars()
+        self._start_resource_monitor()
         self._connect()
         self.controller.document.add_listener(self._on_document_changed)
         self._on_document_changed(self.controller.document)
@@ -249,6 +288,7 @@ class MainWindow(QMainWindow):
         止め、その一時 npz を消す。止めないと子プロセスと一時ファイルが
         残る。まだ撃っていない debounce 再計算も捨てる。
         """
+        self._resource_timer.stop()
         self.controller.scheduler.cancel()
         self.controller.cancel_heavy_job()
         for provider in self._stage_providers:
@@ -348,6 +388,26 @@ class MainWindow(QMainWindow):
         self.history_toolbar.addAction(self.undo_action)
         self.history_toolbar.addAction(self.redo_action)
 
+        # CPU/メモリ使用率モニター。右端に寄せるため伸縮スペーサーを挟む。
+        spacer = QWidget(self)
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.history_toolbar.addWidget(spacer)
+        self._resource_label = QLabel("CPU: --%  MEM: --%", self)
+        self.history_toolbar.addWidget(self._resource_label)
+
+    def _start_resource_monitor(self) -> None:
+        """2秒おきにCPU/メモリ使用率を更新する (システム全体)。"""
+        psutil.cpu_percent(interval=None)  # 最初の呼び出しは基準値取りのみ
+        self._resource_timer = QTimer(self)
+        self._resource_timer.setInterval(RESOURCE_MONITOR_INTERVAL_MS)
+        self._resource_timer.timeout.connect(self._update_resource_usage)
+        self._resource_timer.start()
+
+    def _update_resource_usage(self) -> None:
+        cpu = psutil.cpu_percent(interval=None)
+        mem = psutil.virtual_memory().percent
+        self._resource_label.setText(f"CPU: {cpu:.0f}%  MEM: {mem:.0f}%")
+
     def _connect(self) -> None:
         palette = self.command_palette
         palette.open_data_panel.filesChosen.connect(self._on_files_chosen)
@@ -428,75 +488,180 @@ class MainWindow(QMainWindow):
         group.analysisStarted.connect(self._on_analysis_started)
         group.analysisFinished.connect(self._on_analysis_finished)
         group.analysisProgress.connect(self._on_analysis_progress)
+        group.runLogEvent.connect(self._on_run_log_event)
 
     # -- slots ---------------------------------------------------------
     def _on_files_chosen(self, paths: list[str]) -> None:
-        """列を追加する前に seg2 の位置情報の状態を判定する (plan50 T2)。
+        """列を追加する前に位置情報・必須パラメータの状態を判定する。
+
+        seg2 / .DAT は ``datasheet_preflight`` (plan50 T2)、``.npz`` は
+        ``input_params`` (T9) が見る。``pf.check`` は ``.npz`` を
+        ``OK_JSON`` で素通しするので、必須パラメータの検査はその**後**に
+        挿す —— sg2 側の判定は 1 行も変えない。
 
         拒否されたファイルがあっても、同時に選ばれた他のファイルは追加する。
+        どちらの理由で拒否されたかは別の文面になるが、**ダイアログは 1 回
+        だけ**出す (sg2 と npz が同時に拒否されても 2 回出さない)。
         """
         from src.seisbricks.app import datasheet_preflight as pf
+        from src.seisbricks.app import input_params as ip
 
         accepted: list[str] = []
         obs_ids: dict[str, str | None] = {}
-        refused: list[str] = []
-        reasons: list[str] = []
-        for path in paths:
-            verdict, obs_id, reason = pf.check(path, datasheet_path=self._datasheet_path)
+        need_datasheet: list[tuple[str, str]] = []
+        missing_params: list[tuple[str, str]] = []
+
+        def accept(path: str) -> bool:
+            """必須パラメータを検査し、通れば ``accepted`` に入れて True。
+
+            ``ip.check`` は ``.npz`` 以外を「チェック対象外」として
+            素通しするので、拡張子の分岐は 1 箇所 (input_params 側) に
+            寄せてある。
+            """
+            report = ip.check(path)
+            if report.verdict in (ip.InputVerdict.MISSING, ip.InputVerdict.UNREADABLE):
+                missing_params.append((path, report.reason))
+                return False
+            accepted.append(path)
+            return True
+
+        checked = [
+            (path, *pf.check(path, datasheet_path=self._datasheet_path))
+            for path in paths
+        ]
+        # 壊れた JSON が複数あるときだけ「以降すべてに適用」を出す。
+        offer_all = (
+            sum(verdict is pf.Preflight.BROKEN_JSON for _p, verdict, _o, _r in checked)
+            > 1
+        )
+        sticky_choice: str | None = None
+        for path, verdict, obs_id, reason in checked:
             if verdict is pf.Preflight.OK_JSON:
-                accepted.append(path)
+                accept(path)
             elif verdict is pf.Preflight.OK_DATASHEET:
-                accepted.append(path)
-                obs_ids[path] = obs_id
-            elif verdict is pf.Preflight.BROKEN_JSON:
-                ok, why = self._recover_sidecar(path, obs_id, reason)
-                if ok:
-                    accepted.append(path)
+                if accept(path):
                     obs_ids[path] = obs_id
+            elif verdict is pf.Preflight.BROKEN_JSON:
+                choice = sticky_choice or self.ask_sidecar_recovery(
+                    "サイドカー JSON が壊れています",
+                    f"{os.path.basename(path)}: {reason}\n\n"
+                    "読み込みを中止するか、datasheet から再生成するか選んでください。"
+                    "(再生成すると既存の JSON は .json.bak に退避されます)",
+                    offer_all=offer_all,
+                )
+                if choice.endswith("_all"):
+                    sticky_choice = choice
+                ok, why = self._recover_sidecar(path, obs_id, choice)
+                if ok:
+                    if accept(path):
+                        obs_ids[path] = obs_id
                 else:
-                    refused.append(path)
-                    reasons.append(why)
+                    need_datasheet.append((path, why))
             else:
-                refused.append(path)
-                reasons.append(reason)
-        if refused:
-            names = "\n".join(
-                f"・{os.path.basename(p)}" + (f" ({r})" if r else "")
-                for p, r in zip(refused, reasons)
+                need_datasheet.append((path, reason))
+        n_rejected = len(need_datasheet) + len(missing_params)
+        if n_rejected:
+            self._report_rejected_files(
+                (
+                    (pf.NEED_DATASHEET_MESSAGE, need_datasheet),
+                    (ip.MISSING_PARAMS_HEADER, missing_params),
+                ),
+                total=len(paths),
             )
-            self.show_blocking_error(
-                "データを開けません", f"{pf.NEED_DATASHEET_MESSAGE}\n\n{names}"
-            )
+        rejected_note = f" ({n_rejected} 件は開けませんでした)" if n_rejected else ""
         if accepted:
             lanes = self.controller.add_lanes_from_paths(
                 accepted, datasheet_path=self._datasheet_path, obs_id_of=obs_ids
             )
-            self.statusBar().showMessage(f"{len(lanes)} 列を追加しました。")
+            self.statusBar().showMessage(f"{len(lanes)} 列を追加しました。{rejected_note}")
+        elif n_rejected:
+            self.statusBar().showMessage(f"{n_rejected} 件のファイルを開けませんでした。")
 
-    def _ask_sidecar_recovery(self, title: str, text: str) -> str:
+    def _report_rejected_files(
+        self, groups: tuple[tuple[str, list[tuple[str, str]]], ...], *, total: int
+    ) -> None:
+        """開けなかったファイルを、ログへは全件・画面へは要約で知らせる。
+
+        本文は理由ごとに先頭 :data:`REJECTED_LIST_LIMIT` 件まで (件数に依らず
+        窓の大きさが一定)。全件はフルパス付きで詳細欄とログに入れる。
+        """
+        groups = tuple((header, group) for header, group in groups if group)
+        n_rejected = sum(len(group) for _header, group in groups)
+        for header, group in groups:
+            for path, reason in group:
+                logger.warning("開けないファイル: %s (%s)", path, reason or header)
+
+        def line(name: str, reason: str) -> str:
+            return f"・{name}" + (f" ({reason})" if reason else "")
+
+        sections = []
+        details = []
+        for header, group in groups:
+            shown = [line(os.path.basename(p), r) for p, r in group[:REJECTED_LIST_LIMIT]]
+            if len(group) > REJECTED_LIST_LIMIT:
+                shown.append(f"…ほか {len(group) - REJECTED_LIST_LIMIT} 件")
+            sections.append(f"{header} ({len(group)} 件)\n\n" + "\n".join(shown))
+            details.append(
+                f"{header} ({len(group)} 件)\n" + "\n".join(line(p, r) for p, r in group)
+            )
+        summary = f"{total} 件中 {n_rejected} 件を開けませんでした。\n\n" + "\n\n".join(
+            sections
+        )
+        from src.seisbricks.ui import diagnostics
+
+        log = diagnostics.log_path()
+        if log is not None:
+            summary += f"\n\n全件はログにも記録しました: {log}"
+        self.show_file_errors("データを開けません", summary, "\n\n".join(details))
+
+    def _show_file_errors(self, title: str, summary: str, details: str) -> None:
+        """The default ``show_file_errors``: a **non-modal** box with details.
+
+        全件は「詳細を表示」の折りたたみ欄 (スクロール可) に入る。前の通知が
+        開いたままなら閉じて差し替え、通知が積み重ならないようにする。
+        """
+        if self._file_error_box is not None:
+            self._file_error_box.close()
+        box = QMessageBox(
+            QMessageBox.Icon.Warning,
+            title,
+            summary,
+            QMessageBox.StandardButton.Close,
+            self,
+        )
+        box.setDetailedText(details)
+        box.setWindowModality(Qt.WindowModality.NonModal)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        box.finished.connect(lambda _result: setattr(self, "_file_error_box", None))
+        self._file_error_box = box
+        box.show()
+
+    def _ask_sidecar_recovery(
+        self, title: str, text: str, *, offer_all: bool = False
+    ) -> str:
         box = QMessageBox(QMessageBox.Icon.Warning, title, text, parent=self)
         regenerate = box.addButton(
             "datasheet から再生成", QMessageBox.ButtonRole.AcceptRole
         )
         abort = box.addButton("読み込みを中止", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(abort)
+        if offer_all:
+            box.setCheckBox(QCheckBox("以降の壊れた JSON にも同じ選択を適用", box))
         box.exec()
-        return "regenerate" if box.clickedButton() is regenerate else "abort"
+        choice = "regenerate" if box.clickedButton() is regenerate else "abort"
+        if offer_all and box.checkBox().isChecked():
+            choice += "_all"
+        return choice
 
     def _recover_sidecar(
-        self, path: str, obs_id: str | None, reason: str
+        self, path: str, obs_id: str | None, choice: str
     ) -> tuple[bool, str]:
         """壊れた JSON を選択に応じて再生成する (D6: ``.bak`` へ退避してから)。
 
+        ``choice`` は :attr:`ask_sidecar_recovery` の返り値。
         ``(続行してよいか, 拒否時の理由)`` を返す。"abort" では JSON に触れない。
         """
-        choice = self.ask_sidecar_recovery(
-            "サイドカー JSON が壊れています",
-            f"{os.path.basename(path)}: {reason}\n\n"
-            "読み込みを中止するか、datasheet から再生成するか選んでください。"
-            "(再生成すると既存の JSON は .json.bak に退避されます)",
-        )
-        if choice != "regenerate":
+        if not choice.startswith("regenerate"):
             return False, "読み込みを中止しました。"
         if not self._datasheet_path or not obs_id:
             return False, "再生成には datasheet と obs_id が必要です。"
@@ -756,7 +921,7 @@ class MainWindow(QMainWindow):
         if len(views) > 1:
             # v10 p.6: 右列に「反射断面 / NMOスタック速度分布」を出す。
             window.preview_toolbar.set_section_views(
-                [(v, self.SECTION_VIEW_LABELS[v]) for v in views]
+                [(v, self._section_view_label(key, v)) for v in views]
             )
             window.sectionViewSelected.connect(
                 lambda v, k=key: self._on_section_view_selected(k, v)
@@ -824,6 +989,32 @@ class MainWindow(QMainWindow):
         window_title = self._section_window_title(str(block_id))
         if window_title:
             window.setWindowTitle(window_title)
+
+    def _refresh_dispersion_windows(self, block_id: str) -> None:
+        """開いている分散ピッキング窓を、いまの結果で描き直す (plan54 D-3)。
+
+        **窓は開かない** —— 開いていなければ何もしない。``Run`` の完了
+        (``_on_analysis_finished``) から呼ぶ。``変更を適用`` からは呼ばない
+        (v9 p.4: 適用だけでは結果が変わっていない)。
+
+        表示中の target は保つ。編集中 (未適用の点を持っている) の窓は
+        差し替えない —— ``set_series`` が編集を捨ててしまうので、薄くして
+        「古い結果」とだけ見せる (plan54 Q-3 暫定)。
+        """
+        for (owner, stage_id), window in list(self._dispersion_windows.items()):
+            if owner != str(block_id):
+                continue
+            if window.is_editing:
+                window.set_stale(True)
+                continue
+            series = self.group_controller.dispersion_series_for(owner, stage_id)
+            if series is None:
+                continue
+            index = window.current_index
+            window.set_series(series)
+            if index is not None:
+                window.show_index(index)
+            window.set_stale(self.group_controller.is_stale(BlockId(owner)))
 
     def _on_save_section_data(self, block_id: str) -> None:
         """断面窓の ``データの保存``: 縦=深度・横=CMP 位置のグリッド CSV。
@@ -1386,6 +1577,19 @@ class MainWindow(QMainWindow):
     }
     """v10 p.6 の右列の文言。**PDF の綴りそのまま**(中黒・空白を足さない)。"""
 
+    SECTION_VIEW_LABELS_BY_OP = {
+        "group.surface_wave_inversion": {
+            "reflection": "Vs 断面",
+            "wavelength": "波長–深度変換（I-A）",
+        },
+    }
+    """解析ごとの表示名。無い op・無いビューは ``SECTION_VIEW_LABELS`` に落ちる。"""
+
+    def _section_view_label(self, key: str, view: str) -> str:
+        return self.SECTION_VIEW_LABELS_BY_OP.get(self._analysis_op_id(key), {}).get(
+            view, self.SECTION_VIEW_LABELS.get(view, view)
+        )
+
     NMO_SECTION_DEFAULT_CMAP = "gray"
     """v10 p.7:「Rayleigh Wave inversion の結果表示との差異:
     カラーマップ欄 -> default 〔gray〕」。"""
@@ -1738,6 +1942,44 @@ class MainWindow(QMainWindow):
             self.statusBar().repaint()
             self.progress_dock.repaint()
 
+    def _ensure_run_log_visible(self) -> None:
+        """同期実行中でもドックを出す (plan53 D-12)。
+
+        ``processEvents()`` は ``ui/recompute.py`` の ``QTimer`` を再入させるので使わず、
+        show → raise_ → (初回) resizeDocks → layout().activate() → repaint() で配置を確定する。
+        """
+        dock = self.run_log_dock
+        if dock.isVisible():
+            return
+        dock.show()
+        dock.raise_()
+        if not self._run_log_sized:
+            self.resizeDocks(
+                [dock], [RunLogDock.INITIAL_HEIGHT], Qt.Orientation.Vertical
+            )
+            self._run_log_sized = True
+        layout = self.layout()
+        if layout is not None:
+            layout.activate()
+        self.repaint()
+
+    def _on_run_log_event(self, block_id: str, event) -> None:
+        ops = self.run_log.apply(event)
+        is_edge = isinstance(event, (RunBegin, RunEnd))
+        if isinstance(event, RunBegin):
+            self._ensure_run_log_visible()
+        self.run_log_dock.apply_ops(ops)
+        now = time.monotonic()
+        must_paint = is_edge or any(op.kind == "append" for op in ops)
+        if ops and (
+            must_paint or now - self._run_log_painted_at >= self.PROGRESS_REPAINT_INTERVAL_S
+        ):
+            self._run_log_painted_at = now
+            self.run_log_dock.flush_paint()
+
+    def _on_run_log_clear(self) -> None:
+        self.run_log_dock.apply_ops(self.run_log.clear())
+
     def _on_analysis_finished(self, block_id: str, run) -> None:
         self.grid_view.set_analysis_running(block_id, False)
         counted = self._analysis_progress_last
@@ -1754,6 +1996,9 @@ class MainWindow(QMainWindow):
             return
         if not run.ok:
             return  # errorRaised 側が「どの段で止まったか」を出している
+        # plan54: 開いている結果窓を、いまの結果で描き直す(窓は開かない)。
+        self._refresh_section_window(block_id)
+        self._refresh_dispersion_windows(block_id)
         stages = len(run.executed_stages)
         tally = f"{counted[0]}/{counted[1]}、" if counted and counted[1] > 0 else ""
         self.statusBar().showMessage(

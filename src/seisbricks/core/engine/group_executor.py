@@ -44,6 +44,7 @@ from src.seisbricks.core.engine.executor import _canonical_json
 from src.seisbricks.core.model.group import AnalysisBlock, Stage
 from src.seisbricks.core.model.ids import BlockId, LaneId
 from src.seisbricks.core.ops.group_registry import GroupContext, GroupOpRegistry
+from src.seisbricks.core.ops.run_events import StageEvent
 from src.seisbricks.core.ops.ports import (
     Caution,
     ConnectionReport,
@@ -300,7 +301,11 @@ class GroupExecutor:
                     fingerprint=fingerprint,
                     from_cache=True,
                 )
+                if ctx.report_event is not None:
+                    ctx.report_event(StageEvent(stage.id, "cached"))
                 continue
+            if ctx.report_event is not None:
+                ctx.report_event(StageEvent(stage.id, "start"))
             try:
                 value = op.run_stage(stage.id, params, dict(stage.params), value, ctx)
             except Exception as error:  # noqa: BLE001 - どの段で止まったかを返す
@@ -310,6 +315,8 @@ class GroupExecutor:
                 return run
             self.cache.put(fingerprint, value)
             run.executed_stages.append(stage.id)
+            if ctx.report_event is not None:
+                ctx.report_event(StageEvent(stage.id, "done"))
             run.stage_results[stage.id] = StageResult(
                 stage_id=stage.id,
                 value=value,

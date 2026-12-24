@@ -4,7 +4,7 @@ Dataset loading orchestration for the sg2 + JSON sidecar input route.
 
 This module is the first entry of the **dataset loading layer**
 introduced by the SEG-2 / JSON sidecar input refactor (see
-``private/docs/ai_refactor.md`` §3 and §4). Its sole responsibility
+``rules/ai_refactor.md`` §3 and §4). Its sole responsibility
 in this slice is to combine:
 
 - :class:`~src.converter.seg2_reader.SEG2Reader` — pure SEG-2 binary
@@ -76,6 +76,14 @@ class FallbackMetadataWarning(UserWarning):
     :mod:`src.processor.single_processor`, which globally silences
     ``UserWarning``) re-enable just this category via
     ``warnings.simplefilter("always", FallbackMetadataWarning)``.
+    """
+
+
+class ExcludedChannelWarning(UserWarning):
+    """Emitted by :func:`_metadata_to_dict` when a channel is dropped
+    because its ``distance`` / ``x_distance`` / ``z_distance`` value is
+    ``nan`` (a datasheet cell that could not be parsed as a float; see
+    :mod:`src.converter.datasheet_parser`).
     """
 
 
@@ -188,12 +196,13 @@ def load_dataset(
     - ``.sg2`` / ``.seg2`` -> resolves metadata via the json -> Excel -> default
       fallback chain and assembles a dict whose keys match the npz
       schema consumed by ``SingleProcesser._input_*`` (``y``, ``fs``,
+      ``Num_sensor``, ``interval``, ``source``, ``sensor1``,
+      ``distance``, ``unit``, ``shot``, ``condition``, and only when
+      given ``x_distance`` / ``z_distance`` / ``source_x`` /
+      ``source_z``), plus the provenance keys ``metadata_source`` and
+      ``metadata_is_fallback``.
     - ``.dat`` / ``.DAT`` -> same SEG-2 code path as ``.sg2``; any
       SEG2Reader parse error is wrapped with a descriptive message.
-      ``Num_sensor``, ``interval``, ``source_x``, ``sensor1_x``,
-      ``distance``, ``x_distance``, ``z_distance``, ``unit``, ``shot``,
-      ``condition``), plus the provenance keys ``metadata_source`` and
-      ``metadata_is_fallback``.
 
     Parameters
     ----------
@@ -336,9 +345,10 @@ def _load_sg2_as_dict(
     warnings.warn(
         f"Proceeding with default metadata for '{sg2_path}'. "
         f"fs ({fs}) and Num_sensor ({n_sensor}) come from the sg2 "
-        f"file; source_x, distance, sensor1_x, x_distance, z_distance "
-        f"are placeholder values. Check metadata_is_fallback before "
-        f"running geometry-sensitive analyses.",
+        f"file; source, sensor1, interval and distance are placeholder "
+        f"values, and x_distance / z_distance are not set. Check "
+        f"metadata_is_fallback before running geometry-sensitive "
+        f"analyses.",
         FallbackMetadataWarning,
         stacklevel=3,
     )
@@ -530,22 +540,25 @@ def _metadata_to_dict(
     total channel count as a last-resort fallback). Per-axis
     semantics match how downstream filter / analysis code addresses
     each axis with its own array.
+
+    A total-channel index whose ``distance`` / ``x_distance`` /
+    ``z_distance`` value is ``nan`` (a datasheet cell that could not be
+    parsed as a float; see ``src.converter.datasheet_parser``) is
+    dropped from the waveform split and from every returned per-channel
+    array, and an :class:`ExcludedChannelWarning` is emitted for it.
     """
     # Per-channel arrays are indexed in total-channel space
     # (num_sensor * n_components). Their length is the authoritative
     # total-channel count used to bound the chs_range parsing and to
     # slice the waveform. Falls back to num_sensor for records without
     # per-channel arrays (single-component legacy shape).
-    z_full = np.asarray(md.z_distance, dtype=float)
-    x_full = np.asarray(md.x_distance, dtype=float)
-    dist_full = (
-        np.asarray(md.distance, dtype=float)
-        if md.distance is not None
-        else None
-    )
-    total_channels = (
-        int(z_full.shape[0]) if z_full.shape[0] > 0 else int(md.num_sensor)
-    )
+    def _optional_array(arr) -> Optional["np.ndarray"]:
+        return np.asarray(arr, dtype=float) if arr else None
+
+    z_full = _optional_array(md.z_distance)
+    x_full = _optional_array(md.x_distance)
+    dist_full = _optional_array(md.distance)
+    total_channels = md.total_channels
 
     xi = _parse_chs_range(md.x_chs_range, total_channels)
     yi = _parse_chs_range(md.y_chs_range, total_channels)
@@ -558,6 +571,29 @@ def _metadata_to_dict(
             f"only {waveform.shape[0]} channels; cannot slice the "
             f"requested channel ranges."
         )
+
+    # A datasheet cell that could not be parsed as a float is recorded as
+    # nan by src.converter.datasheet_parser. Drop that total-channel
+    # index from the waveform split and from every per-channel array
+    # (via xi/yi/zi) so the channel is excluded from the analysis
+    # entirely, instead of letting a nan reach downstream processing.
+    invalid_idx = set()
+    for arr in (z_full, x_full, dist_full):
+        if arr is not None:
+            invalid_idx.update(int(i) for i in np.flatnonzero(np.isnan(arr)))
+    if invalid_idx:
+        for i in sorted(invalid_idx):
+            warnings.warn(
+                f"Observation id {md.obs_id!r}: total-channel index "
+                f"{i} has a non-numeric distance / x_distance / "
+                f"z_distance value in the datasheet; excluding this "
+                f"channel from the analysis.",
+                ExcludedChannelWarning,
+                stacklevel=3,
+            )
+        xi = tuple(i for i in xi if i not in invalid_idx) if xi else xi
+        yi = tuple(i for i in yi if i not in invalid_idx) if yi else yi
+        zi = tuple(i for i in zi if i not in invalid_idx) if zi else zi
 
     x_arr, y_arr, z_arr = _split_waveform(waveform, xi, yi, zi)
 
@@ -585,34 +621,44 @@ def _metadata_to_dict(
             return arr
         return arr[list(primary_idx)]
 
-    # ``md.excdistance`` is the scalar source-to-sensor1 offset and is
-    # preserved separately as ``source_x`` / ``sensor1_x``. When the
-    # workbook's optional 'distance' sheet supplied per-channel values
-    # for this obs_id, they win over the derivation (sliced to the
-    # primary axis); otherwise the canonical sensor1_x + arange*interval
-    # construction is used unchanged.
+    # When the workbook's optional 'distance' sheet supplied per-channel
+    # values for this obs_id, they win over the derivation (sliced to the
+    # primary axis); otherwise the canonical sensor1 + arange*interval
+    # construction is used. get_record / the sidecar loader guarantee one
+    # of the two is available (00_vocabulary.md §2 rule 3).
     if dist_full is not None:
         distance = _to_primary_axis(dist_full)
     else:
         distance = (
-            float(md.sensor1_x)
+            float(md.sensor1)
             + np.arange(per_axis_n, dtype=float) * float(md.interval)
         )
     out: Dict[str, Any] = {
         "fs": fs,
-        "interval": md.interval,
-        "source_x": md.source_x,
-        "sensor1_x": md.sensor1_x,
+        "source": md.source,
         "Num_sensor": per_axis_n,
         "distance": distance,
-        "x_distance": _to_primary_axis(x_full),
-        "z_distance": _to_primary_axis(z_full),
-        "unit": "v",
+        "unit": md.unit if md.unit is not None else "v",
         "shot": md.shot_method if md.shot_method is not None else "",
         "condition": md.condition if md.condition is not None else "",
         "metadata_source": source,
         "metadata_is_fallback": False,
     }
+    # interval / sensor1 may be absent when 'distance' is given; the
+    # normalization layer (src/io/params.py) then derives them. Optional
+    # parameters are stored only when given (00_vocabulary.md §1.2).
+    if md.interval is not None:
+        out["interval"] = md.interval
+    if md.sensor1 is not None:
+        out["sensor1"] = md.sensor1
+    if x_full is not None:
+        out["x_distance"] = _to_primary_axis(x_full)
+    if z_full is not None:
+        out["z_distance"] = _to_primary_axis(z_full)
+    if md.source_x is not None:
+        out["source_x"] = md.source_x
+    if md.source_z is not None:
+        out["source_z"] = md.source_z
     if x_arr is not None:
         out["x"] = x_arr
     if y_arr is not None:
@@ -625,18 +671,21 @@ def _metadata_to_dict(
 def _default_dict(
     waveform: "np.ndarray", fs: int, n_sensor: int
 ) -> Dict[str, Any]:
-    """Default-metadata dict used when both JSON and Excel are unavailable."""
+    """Default-metadata dict used when both JSON and Excel are unavailable.
+
+    ``x_distance`` / ``z_distance`` are deliberately **not** set: optional
+    parameters are never stored as defaults (00_vocabulary.md §1.2), so a
+    flat placeholder cannot be mistaken for measured topography.
+    """
     interval = 1.0
     return {
         "y": waveform,
         "fs": fs,
         "interval": interval,
-        "source_x": 0.0,
-        "sensor1_x": 0.0,
+        "source": 0.0,
+        "sensor1": 0.0,
         "Num_sensor": n_sensor,
         "distance": np.arange(n_sensor, dtype=float) * interval,
-        "x_distance": np.arange(n_sensor, dtype=float) * interval,
-        "z_distance": np.zeros(n_sensor, dtype=float),
         "unit": "v",
         "shot": "",
         "condition": "fallback_default",
@@ -647,6 +696,7 @@ def _default_dict(
 
 __all__ = [
     "FallbackMetadataWarning",
+    "ExcludedChannelWarning",
     "Sg2WithSidecar",
     "load_dataset",
     "load_from_sg2_json",

@@ -5,7 +5,7 @@ A thin, executor-friendly restatement of ``Grid.chains()``
 "comes right before, in this lane's row order". There is no cross-lane
 branching in this graph — each lane's blocks form a simple path — because a
 Block's ``span`` only ever names *which* lanes it applies to, not a shared
-data-flow edge between lanes (see docs/ui/images/model_class.svg: "span は
+data-flow edge between lanes (see specs/ui/images/model_class.svg: "span は
 lane ID の集合(表示座標ではない)").
 """
 

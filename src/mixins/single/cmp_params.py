@@ -1,21 +1,11 @@
 import numpy as np
 
-
-def _is_unset(value):
-    """``None`` と npz 由来の ``array(None, dtype=object)`` を未設定と判定する。
-
-    ``TraceEditor.save`` は ``None`` も保存対象に含めるため、npz から復元すると
-    0 次元 object 配列になり素の ``is None`` 判定を通り抜ける。
-    ``TraceEditor.sort_by_distance`` の ``has_valid_values`` と同じ考え方。
-    """
-    if value is None:
-        return True
-    return (
-        isinstance(value, np.ndarray)
-        and value.shape == ()
-        and value.dtype == object
-        and value.item() is None
-    )
+# ``_is_unset`` の定義は取得パラメータの正規化層へ移した
+# (``src/io/params.py``)。``src.io`` から ``src.mixins.single`` を import すると
+# ``src/mixins/single/__init__.py`` 経由で ``filter`` / ``fft2d`` が走り
+# ``matplotlib`` を引き込んでしまうため、依存の向きを逆にしてある。
+# ここからの import は従来どおり動く (定義は 1 つだけ)。
+from src.io.params import _is_unset, resolve_source  # noqa: F401  (_is_unset は後方互換の再 export)
 
 
 class CmpParams:
@@ -31,22 +21,28 @@ class CmpParams:
         あり、起伏のある測線では両者は一致しない（平坦かつ 0 点を共有する測線で
         のみ一致する）。
 
-        ``source`` は任意キーで既存データの多くは ``source_x`` しか持たないため、
-        未設定時は ``source_x`` を代用し、その旨を 1 インスタンスにつき 1 回だけ
-        通知する。
+        この意味論の原典は ``src/io/params.py`` (``00_vocabulary.md`` §1-§3) へ
+        移設済みである。新しい規約はここで発明せず、あちらに足すこと。
+
+        ``source`` は必須 (``00_vocabulary.md`` §1.1)。``source_x`` しか持たないのは
+        ローダを通らない手組みのオブジェクトで、その場合は ``source_x`` を弧長として
+        代用し、その旨を 1 インスタンスにつき 1 回だけ通知する。
         """
         source = getattr(self, "source", None)
+        # 代用の規則 (source が無ければ source_x を弧長として読む) は
+        # ``src/io/params.resolve_source`` が持つ (00_vocabulary.md §3)。
+        # 両方無ければここで MissingParameterError になる。
+        resolved = resolve_source(self)
         if _is_unset(source):
             if not getattr(self, "_hitpoint_fallback_notified", False):
                 print(
                     f"[{getattr(self, 'name', '?')}] self.source が未設定のため、"
-                    f"self.source_x (={self.source_x}) を self.source の代用として "
+                    f"self.source_x (={resolved}) を self.source の代用として "
                     "CMP 座標を計算します。起伏のある測線では、測線に沿った距離と"
                     "水平距離の差だけ CMP 位置がずれます。"
                 )
                 self._hitpoint_fallback_notified = True
-            return self.source_x
-        return source
+        return resolved
 
     def get_all_CMP(self, round=4):
         hitpoint = self._resolve_hitpoint()

@@ -1,7 +1,7 @@
 """Grid/Lane/Row/Block: the GUI-independent processing-pipeline data model.
 
-See docs/ui/images/model_class.svg for the class relationships and
-docs/ui/images/architecture_layers.svg for how this fits into the layer
+See specs/ui/images/model_class.svg for the class relationships and
+specs/ui/images/architecture_layers.svg for how this fits into the layer
 stack. GroupLane/AnalysisBlock/Stage live in ``group.py`` (prompt6); a Grid
 holds them in ``group_lanes``, a list kept *separate* from ``lanes`` so that
 every existing consumer of ``lanes`` / ``lanes_by_order()`` / ``chains()``

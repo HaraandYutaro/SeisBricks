@@ -10,7 +10,7 @@ equivalent for) matters more than interactive performance.
 Requires the approved diff to ``src/plotting/backend_base.py`` /
 ``src/plotting/backends/matplotlib_backend.py`` (prompt5.md「既存コード実測
 メモ」の承認済み差分・案A, applied under the repository's approval-first
-rule in ``library/docs/ai_refactor.md``):
+rule in ``rules/ai_refactor.md``):
 
 1. ``_finalize(..., *, close: bool = True)`` — only closes the figure when
    ``close`` is true.
@@ -68,7 +68,7 @@ class MplHost(QWidget):
             t_sec=frame.t_sec,
             interval=frame.interval,
             distance=frame.spacing_array,
-            source_x=frame.source_x,
+            source=frame.source,
             spacing=_SPACING,
             fill=True,
             xlabel=frame.x_label,

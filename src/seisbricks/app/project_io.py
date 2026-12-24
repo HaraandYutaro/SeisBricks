@@ -10,7 +10,7 @@ project shows its results straight from cache instead of recomputing
 Two decisions make that work.
 
 **``SensorGeometry`` is embedded, not referenced.**
-docs/ui/sensor_geometry_schema.md §6 requires it, and the fingerprint
+specs/ui/sensor_geometry_schema.md §6 requires it, and the fingerprint
 depends on it: a geometry re-derived from the npz at load time could differ
 (a sidecar edited meanwhile, a file moved) and would silently invalidate
 every cached result. The saved geometry is therefore authoritative for the

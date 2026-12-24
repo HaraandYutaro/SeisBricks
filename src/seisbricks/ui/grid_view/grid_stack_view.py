@@ -3443,21 +3443,34 @@ class GridStackView(QGraphicsView):
         ``グループ化`` goes through ``request_make_group()`` — the very method
         ``Ctrl+G`` calls — so the mock's new right-click entry (v2 p.4) and
         the old shortcut cannot drift into two different behaviours.
+
+        ``削除`` follows the same selection as ``グループ化`` and the
+        `Delete` key: right-clicking inside a multi-column selection removes
+        every selected column, not just the one under the pointer. A column
+        outside the selection is removed alone (``_select_lane_for_menu``
+        has already made it the selection on a real right-click).
         """
         header = next(
             (h for h in self._scene.lane_headers if h.lane_id == lane_id), None
         )
         if header is None:
             return None
+        if lane_id in set(self._selected_lane_ids):
+            remove_ids = list(self._selected_lane_ids)
+        else:
+            remove_ids = [lane_id]
         menu, remove_action, group_action = build_lane_menu(
             self,
             lane_name=header.name,
             index=header.index,
             total=header.total,
             selected_lane_count=len(self._selected_lane_ids),
+            remove_count=len(remove_ids),
         )
         remove_action.triggered.connect(
-            lambda _checked=False, lid=lane_id: self.request_remove_lane(lid)
+            lambda _checked=False, ids=tuple(remove_ids): self.laneRemoveRequested.emit(
+                [str(lid) for lid in ids]
+            )
         )
         group_action.triggered.connect(
             lambda _checked=False: self.request_make_group()

@@ -4,10 +4,22 @@ Datasheet parser for the canonical seismic-survey Excel workbook.
 
 This module is the dedicated **datasheet parsing layer** introduced as
 Slice 2 of the SEG-2 / JSON sidecar input refactor (see
-``private/docs/ai_refactor.md`` §3 and §6). Its sole responsibility is
-to read the canonical workbook
-``sample_data/datasheet/datasheet_example.xlsx`` and turn one observation
-row into a normalized in-memory record.
+the repository's AI-refactor rules, §3 and §6). Its sole responsibility is
+to read a survey datasheet workbook and turn one observation row into a
+normalized in-memory record.
+
+Two layouts are recognised (``docs/datasheet_guide_free.md`` of the repository):
+
+- **template** (``sample_data/datasheet/datasheet.xlsx``, 2026-10-18): a
+  ``Parameters`` sheet plus optional ``distance`` / ``z_distance`` /
+  ``source_x`` sheets. Rows 1-2 of every sheet are explanations; the header
+  row is the first row whose first cell is ``No``. Per-receiver values are
+  indexed by **receiver number** (``ch1`` = the first receiver of every
+  component) and expanded here onto each component's channel range.
+- **legacy** (``Sheet1`` + optional per-channel sheets, described below).
+  A legacy workbook with a ``source`` sheet (amenomiya type) reads that
+  sheet as ``source`` (arc length) and ``Sheet1``'s ``起振位置x`` as
+  ``source_x`` (horizontal) — user decision 2026-10-18.
 
 This module:
 
@@ -17,18 +29,29 @@ This module:
 - never produces JSON sidecars or NPZ snapshots
 - never touches ``SingleProcesser`` or any plotting code
 
-The canonical workbook is expected to contain three sheets, and may
-optionally contain a fourth:
+The workbook must contain ``Sheet1`` and may contain three per-channel
+sheets (canonical data-parameter vocabulary §1 / prompt_mig4 R6):
 
 - ``Sheet1``      survey-/acquisition-level metadata, keyed by ``No``
-- ``z_distance``  per-channel z-distance arrays, keyed by the same ``No``
-- ``x_distance``  per-channel x-distance arrays, keyed by the same ``No``
-- ``distance``    (optional) per-channel ground-distance arrays, keyed
-  by the same ``No``. When this sheet is present and contains a row
-  for the requested observation id, its values become the canonical
-  source for :attr:`NormalizedMetadata.distance`; otherwise that field
-  is left as ``None`` and downstream consumers fall back to the
-  ``sensor1_x + i*interval`` derivation.
+- ``distance``    (optional) per-channel arc-length (along-line)
+  coordinates [m], in the same system as ``source`` / ``sensor1``.
+  When absent, downstream consumers derive ``sensor1 + i*interval``.
+- ``x_distance``  (optional) per-channel horizontal coordinates [m].
+  When absent, consumers use ``distance`` in its place.
+- ``z_distance``  (optional) per-channel absolute elevation [m], up is
+  positive. When absent, consumers treat the line as flat.
+
+A per-channel sheet that is missing, has no row for the observation id,
+or has an all-empty row for it yields ``None`` for that field.
+
+``Sheet1`` columns are bound through :data:`_HDR_ALIASES`: the canonical
+(English) header is the primary name and the legacy Japanese header is an
+alias, so existing workbooks keep loading. ``No`` / ``source`` are the
+required columns; ``Num_sensor`` is optional and derived from the channel
+ranges (2026-10-18). Receiver positions need either
+``interval`` & ``sensor1`` or a ``distance`` row (§2 rule 3). The legacy
+``起振位置x`` column is read as the **arc-length** source position
+(user decision Q7, 2026-10-17).
 
 Public entry points:
 
@@ -41,6 +64,7 @@ Public entry points:
 Design boundaries for this slice (intentionally narrow):
 
 - Column binding is by **header name only** (never positional indices).
+  A canonical name and one of its aliases in the same sheet is an error.
 - Schema mismatches fail loudly with human-readable :class:`ValueError`
   messages that include sheet name, row number, and observation id.
 - Cross-checks against ``SEG2Reader.get_max_ch()`` are explicitly
@@ -51,11 +75,16 @@ Design boundaries for this slice (intentionally narrow):
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, Mapping, Optional, Tuple, Union
 
 import openpyxl as xl
+
+from src.io.params import MISSING_GEOMETRY_MESSAGE
+
+_logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -63,48 +92,74 @@ import openpyxl as xl
 # ---------------------------------------------------------------------------
 
 _SHEET_META: str = "Sheet1"
+# Optional per-channel sheets. Intentionally NOT underscored, per project spec.
 _SHEET_Z: str = "z_distance"
 _SHEET_X: str = "x_distance"
-# Optional fourth sheet. Intentionally NOT underscored, per project spec.
 _SHEET_DISTANCE: str = "distance"
+# Template layout (sample_data/datasheet/datasheet.xlsx).
+_SHEET_PARAMETERS: str = "Parameters"
+_SHEET_SOURCE_XZ: str = "source_x"
+# Legacy amenomiya-type workbooks carry the arc-length source here.
+_SHEET_LEGACY_SOURCE: str = "source"
+# How far down to look for a sheet's ``No`` header row.
+_HEADER_SEARCH_ROWS: int = 10
 
-# Required Sheet1 headers (exact strings as they appear in the workbook).
+# Canonical Sheet1 header names (prompt_mig4 R6).
 _HDR_NO: str = "No"
-_HDR_SHOT_METHOD: str = "起振方法"
-_HDR_CONDITION: str = "側線条件"
-_HDR_EXCDISTANCE: str = "起振点とセンサー1との距離(センサーの並ぶ方向が正)"
-_HDR_SOURCE_X: str = "起振位置x"
-_HDR_SENSOR1_X: str = "x(sensor1)"
-_HDR_INTERVAL: str = "間隔"
-_HDR_NUM_SENSOR: str = "センサー数"
-_HDR_X_CHS: str = "X方向のch"
-_HDR_Y_CHS: str = "Y方向のch"
-_HDR_Z_CHS: str = "Z方向のch"
-_HDR_X_REVERSE: str = "X-反転"
-_HDR_Y_REVERSE: str = "Y-反転"
-_HDR_Z_REVERSE: str = "Z-反転"
+_HDR_SHOT_METHOD: str = "shot"
+_HDR_CONDITION: str = "condition"
+_HDR_EXCDISTANCE: str = "excdistance"
+_HDR_SOURCE: str = "source"
+_HDR_SOURCE_X: str = "source_x"
+_HDR_SOURCE_Z: str = "source_z"
+_HDR_SENSOR1: str = "sensor1"
+_HDR_INTERVAL: str = "interval"
+_HDR_NUM_SENSOR: str = "Num_sensor"
+_HDR_X_CHS: str = "x_chs"
+_HDR_Y_CHS: str = "y_chs"
+_HDR_Z_CHS: str = "z_chs"
+_HDR_X_REVERSE: str = "x_reverse"
+_HDR_Y_REVERSE: str = "y_reverse"
+_HDR_Z_REVERSE: str = "z_reverse"
+_HDR_UNIT: str = "unit"
+_HDR_FS: str = "fs"
 
+# Canonical name -> accepted header strings (canonical first, then the
+# legacy Japanese headers of the old Sheet1 workbooks; "source(m)" is the
+# template header of sample_data/datasheet/datasheet.xlsx).
+# ``excdistance`` has no canonical header: the column is retired
+# (00_vocabulary.md §1.3) and is only read from legacy workbooks.
+_HDR_ALIASES: Dict[str, Tuple[str, ...]] = {
+    _HDR_NO: ("No",),
+    _HDR_SHOT_METHOD: ("shot", "起振方法"),
+    _HDR_CONDITION: ("condition", "側線条件"),
+    _HDR_EXCDISTANCE: ("起振点とセンサー1との距離(センサーの並ぶ方向が正)",),
+    _HDR_SOURCE: ("source", "source(m)", "起振位置x"),
+    _HDR_SOURCE_X: ("source_x",),
+    _HDR_SOURCE_Z: ("source_z",),
+    _HDR_SENSOR1: ("sensor1", "x(sensor1)"),
+    _HDR_INTERVAL: ("interval", "間隔"),
+    _HDR_NUM_SENSOR: ("Num_sensor", "センサー数"),
+    _HDR_X_CHS: ("x_chs", "X方向のch"),
+    _HDR_Y_CHS: ("y_chs", "Y方向のch"),
+    _HDR_Z_CHS: ("z_chs", "Z方向のch"),
+    _HDR_X_REVERSE: ("x_reverse", "X-反転"),
+    _HDR_Y_REVERSE: ("y_reverse", "Y-反転"),
+    _HDR_Z_REVERSE: ("z_reverse", "Z-反転"),
+    _HDR_UNIT: ("unit",),
+    _HDR_FS: ("fs",),
+}
+
+# Required Sheet1 columns, by canonical name.
 _REQUIRED_META_HEADERS: Tuple[str, ...] = (
     _HDR_NO,
-    _HDR_SHOT_METHOD,
-    _HDR_CONDITION,
-    _HDR_EXCDISTANCE,
-    _HDR_SOURCE_X,
-    _HDR_SENSOR1_X,
-    _HDR_INTERVAL,
-    _HDR_NUM_SENSOR,
-    _HDR_X_CHS,
-    _HDR_Y_CHS,
-    _HDR_Z_CHS,
-    _HDR_X_REVERSE,
-    _HDR_Y_REVERSE,
-    _HDR_Z_REVERSE,
+    _HDR_SOURCE,
 )
 
-# Required headers on z_distance / x_distance sheets (the join column).
+# Required headers on the per-channel sheets (the join column).
 _REQUIRED_DIST_HEADERS: Tuple[str, ...] = (_HDR_NO,)
 
-# Per-channel column prefix on z_distance / x_distance sheets ("ch1", "ch2", ...).
+# Per-channel column prefix on the distance / x_distance / z_distance sheets ("ch1", "ch2", ...).
 _DIST_CHANNEL_PREFIX: str = "ch"
 
 
@@ -117,32 +172,38 @@ _DIST_CHANNEL_PREFIX: str = "ch"
 class NormalizedMetadata:
     """One observation's normalized metadata, parsed from the workbook.
 
-    Channel arrays (``z_distance`` / ``x_distance``) are exposed as
-    ``tuple[float, ...]`` so the record stays hashable and immutable.
-    They are indexed in **total-channel** space: a survey may record
-    several components per physical sensor (e.g. 24 sensors x 2
+    Field names follow the canonical vocabulary
+    (canonical data-parameter vocabulary §1): ``source`` and
+    ``sensor1`` are **arc-length** (along-line) coordinates, in the same
+    system as ``distance``. ``source_x`` / ``source_z`` are the optional
+    horizontal position / elevation of the source and are ``None`` unless
+    the workbook gives them.
+
+    Channel arrays (``distance`` / ``x_distance`` / ``z_distance``) are
+    exposed as ``tuple[float, ...]`` so the record stays hashable and
+    immutable. Each is optional (``None`` when its sheet or row is
+    absent). They are indexed in **total-channel** space: a survey may
+    record several components per physical sensor (e.g. 24 sensors x 2
     components Y+Z = 48 channels), so their length equals
     ``num_sensor * n_components`` (``n_components >= 1``) after
     validation in :func:`get_record`. For single-component sheets this
     reduces to ``num_sensor``.
 
-    The optional ``distance`` field carries the per-channel ground-
-    distance array sourced from the optional ``distance`` sheet of the
-    workbook. It is ``None`` when the sheet is absent or does not
-    contain a row for the requested observation id; consumers must
-    treat ``None`` as "fall back to the existing derivation"
-    (``sensor1_x + i*interval``). When present, its length matches the
-    same total-channel length as ``z_distance`` / ``x_distance`` after
-    validation in :func:`get_record`.
+    ``interval`` / ``sensor1`` may be ``None`` only when ``distance`` is
+    given (§2 rule 3). Consumers derive ``sensor1 + i*interval`` when
+    ``distance`` is ``None``.
+
+    ``excdistance`` is kept only so legacy (schema ``"1.0"``) sidecars
+    still load; it is never written to new sidecars.
     """
 
     obs_id: Any
     shot_method: Any
     condition: Any
     excdistance: Any
-    source_x: float
-    sensor1_x: float
-    interval: float
+    source: float
+    sensor1: Optional[float]
+    interval: Optional[float]
     num_sensor: int
     x_chs_range: Any
     y_chs_range: Any
@@ -150,9 +211,26 @@ class NormalizedMetadata:
     x_reverse: Any
     y_reverse: Any
     z_reverse: Any
-    z_distance: Tuple[float, ...]
-    x_distance: Tuple[float, ...]
+    z_distance: Optional[Tuple[float, ...]] = None
+    x_distance: Optional[Tuple[float, ...]] = None
     distance: Optional[Tuple[float, ...]] = None
+    source_x: Optional[float] = None
+    source_z: Optional[float] = None
+    unit: Optional[str] = None
+    fs: Optional[float] = None
+
+    @property
+    def total_channels(self) -> int:
+        """Total-channel count (``num_sensor * n_components``).
+
+        The length of the first given per-channel array (``z_distance``,
+        ``x_distance``, ``distance``; :func:`get_record` guarantees they
+        agree), or ``num_sensor`` when none is given.
+        """
+        for arr in (self.z_distance, self.x_distance, self.distance):
+            if arr:
+                return len(arr)
+        return int(self.num_sensor)
 
 
 @dataclass(frozen=True)
@@ -180,6 +258,10 @@ class DatasheetIndex:
     z_row_numbers: Mapping[str, int]
     x_row_numbers: Mapping[str, int]
     distance_row_numbers: Mapping[str, int]
+    # "legacy": per-channel arrays are in total-channel space.
+    # "template": per-channel arrays are per receiver and are expanded onto
+    # each component's channel range in get_record.
+    layout: str = "legacy"
 
 
 # ---------------------------------------------------------------------------
@@ -209,30 +291,47 @@ def load_datasheet(path: Union[str, Path]) -> DatasheetIndex:
 
     wb = xl.load_workbook(path, read_only=True, data_only=True)
     try:
-        for sheet_name in (_SHEET_META, _SHEET_Z, _SHEET_X):
-            if sheet_name not in wb.sheetnames:
-                raise ValueError(
-                    f"Datasheet '{path}' is missing required sheet "
-                    f"'{sheet_name}'. Found sheets: {wb.sheetnames}."
-                )
+        layout = "template" if _SHEET_PARAMETERS in wb.sheetnames else "legacy"
+        meta_sheet = _SHEET_PARAMETERS if layout == "template" else _SHEET_META
+        if meta_sheet not in wb.sheetnames:
+            raise ValueError(
+                f"Datasheet '{path}' is missing required sheet "
+                f"'{_SHEET_PARAMETERS}' (template) or '{_SHEET_META}' "
+                f"(legacy). Found sheets: {wb.sheetnames}."
+            )
 
         meta_records, meta_rows = _index_meta_sheet(
-            wb[_SHEET_META], path, _REQUIRED_META_HEADERS
+            wb[meta_sheet], path, _REQUIRED_META_HEADERS
         )
-        z_records, z_rows = _index_dist_sheet(
-            wb[_SHEET_Z], path, _REQUIRED_DIST_HEADERS
-        )
-        x_records, x_rows = _index_dist_sheet(
-            wb[_SHEET_X], path, _REQUIRED_DIST_HEADERS
-        )
-        # The 'distance' sheet is optional. When absent we expose empty
-        # maps so downstream lookups simply find no override entry.
-        if _SHEET_DISTANCE in wb.sheetnames:
-            distance_records, distance_rows = _index_dist_sheet(
-                wb[_SHEET_DISTANCE], path, _REQUIRED_DIST_HEADERS
+
+        if layout == "template":
+            # source_x / source_z live on their own optional sheet.
+            if _SHEET_SOURCE_XZ in wb.sheetnames:
+                _merge_source_sheet(
+                    meta_records, wb[_SHEET_SOURCE_XZ], path,
+                    fields=(_HDR_SOURCE_X, _HDR_SOURCE_Z),
+                )
+        elif _SHEET_LEGACY_SOURCE in wb.sheetnames:
+            # amenomiya type: the 'source' sheet is the arc-length source and
+            # Sheet1's 起振位置x was the hand-computed horizontal position.
+            _merge_legacy_source_sheet(
+                meta_records, wb[_SHEET_LEGACY_SOURCE], path
             )
-        else:
-            distance_records, distance_rows = {}, {}
+
+        # The per-channel sheets are optional (00_vocabulary.md §1.2).
+        # When absent we expose empty maps so lookups simply find no row.
+        def _optional_dist_sheet(name: str):
+            if name not in wb.sheetnames:
+                return {}, {}
+            return _index_dist_sheet(wb[name], path, _REQUIRED_DIST_HEADERS)
+
+        z_records, z_rows = _optional_dist_sheet(_SHEET_Z)
+        # The template has no x_distance sheet: horizontal positions are
+        # derived from distance and z_distance (src.io.params).
+        x_records, x_rows = (
+            ({}, {}) if layout == "template" else _optional_dist_sheet(_SHEET_X)
+        )
+        distance_records, distance_rows = _optional_dist_sheet(_SHEET_DISTANCE)
     finally:
         wb.close()
 
@@ -246,6 +345,7 @@ def load_datasheet(path: Union[str, Path]) -> DatasheetIndex:
         z_row_numbers=z_rows,
         x_row_numbers=x_rows,
         distance_row_numbers=distance_rows,
+        layout=layout,
     )
 
 
@@ -255,20 +355,22 @@ def get_record(
     """Return the :class:`NormalizedMetadata` for one observation id.
 
     The lookup key is str-normalized so ``891`` and ``"891"`` are
-    treated as the same record. The per-channel arrays in
-    ``z_distance`` and ``x_distance`` are indexed in total-channel
-    space, so their length must be a positive integer multiple of
-    ``num_sensor`` from ``Sheet1.センサー数`` (``num_sensor * n_components``)
-    and must agree with each other; violations raise a
-    :class:`ValueError` with sheet/row/observation context.
+    treated as the same record. The per-channel arrays (``distance`` /
+    ``x_distance`` / ``z_distance``) are optional; those that are given
+    are indexed in total-channel space, so their length must be a
+    positive integer multiple of ``Num_sensor`` (``num_sensor *
+    n_components``) and they must agree with each other. Violations
+    raise a :class:`ValueError` with sheet/row/observation context.
 
     Raises
     ------
     ValueError
-        If the observation id is missing from any of the three sheets,
-        if ``センサー数`` is missing or non-integer, or if the channel
-        array lengths are not a consistent positive multiple of
-        ``センサー数``.
+        If the observation id is missing from ``Sheet1``, if
+        ``Num_sensor`` is missing or non-integer, if ``source`` is empty
+        or non-numeric, if neither ``interval`` & ``sensor1`` nor a
+        ``distance`` row is given (00_vocabulary.md §2 rule 3), or if the
+        given channel arrays are not a consistent positive multiple of
+        ``Num_sensor``.
     """
     key = _obs_key(obs_id)
     if key is None:
@@ -276,77 +378,142 @@ def get_record(
             f"Observation id must be a non-empty value, got {obs_id!r}."
         )
 
+    meta_sheet = _SHEET_PARAMETERS if index.layout == "template" else _SHEET_META
     if key not in index.meta_records:
         raise ValueError(
             f"Observation id '{obs_id}' not found in sheet "
-            f"'{_SHEET_META}' of datasheet '{index.path}'."
-        )
-    if key not in index.z_records:
-        raise ValueError(
-            f"Observation id '{obs_id}' not found in sheet "
-            f"'{_SHEET_Z}' of datasheet '{index.path}' "
-            f"(present in '{_SHEET_META}' at row "
-            f"{index.meta_row_numbers[key]})."
-        )
-    if key not in index.x_records:
-        raise ValueError(
-            f"Observation id '{obs_id}' not found in sheet "
-            f"'{_SHEET_X}' of datasheet '{index.path}' "
-            f"(present in '{_SHEET_META}' at row "
-            f"{index.meta_row_numbers[key]})."
+            f"'{meta_sheet}' of datasheet '{index.path}'."
         )
 
     meta_row_num = index.meta_row_numbers[key]
-    z_row_num = index.z_row_numbers[key]
-    x_row_num = index.x_row_numbers[key]
     meta = index.meta_records[key]
 
+    # Channel ranges, 1-based, per component (only the non-empty ones).
+    axis_channels: Dict[str, Tuple[int, ...]] = {}
+    for axis, header in (("x", _HDR_X_CHS), ("y", _HDR_Y_CHS), ("z", _HDR_Z_CHS)):
+        try:
+            channels = _chs_indices(meta.get(header))
+        except ValueError as exc:
+            raise ValueError(
+                f"Observation id '{obs_id}': '{header}' in sheet "
+                f"'{meta_sheet}' row {meta_row_num} of datasheet "
+                f"'{index.path}': {exc}"
+            ) from exc
+        if channels:
+            axis_channels[axis] = channels
+
+    # Num_sensor is optional (2026-10-18): the receivers per component are
+    # the length of each channel range. When given, it must agree.
+    counts = sorted({len(c) for c in axis_channels.values()})
     raw_num_sensor = meta.get(_HDR_NUM_SENSOR)
-    num_sensor = _coerce_num_sensor(
-        raw_num_sensor,
-        obs_id=obs_id,
-        sheet=_SHEET_META,
-        row=meta_row_num,
-        path=index.path,
+    if raw_num_sensor is None or (
+        isinstance(raw_num_sensor, str) and not raw_num_sensor.strip()
+    ):
+        if not counts:
+            raise ValueError(
+                f"Observation id '{obs_id}': none of x_chs / y_chs / z_chs is "
+                f"given in sheet '{meta_sheet}' row {meta_row_num} of "
+                f"datasheet '{index.path}'; at least one component's channel "
+                f"range is required (e.g. '1-24')."
+            )
+        if len(counts) > 1:
+            raise ValueError(
+                f"Observation id '{obs_id}': the channel ranges give different "
+                f"receiver counts per component {dict((a, len(c)) for a, c in axis_channels.items())} "
+                f"in sheet '{meta_sheet}' row {meta_row_num} of datasheet "
+                f"'{index.path}'; every component must have the same number "
+                f"of receivers."
+            )
+        num_sensor = counts[0]
+    else:
+        num_sensor = _coerce_num_sensor(
+            raw_num_sensor,
+            obs_id=obs_id,
+            sheet=meta_sheet,
+            row=meta_row_num,
+            path=index.path,
+        )
+        if counts and counts != [num_sensor]:
+            raise ValueError(
+                f"Observation id '{obs_id}': '{_HDR_NUM_SENSOR}'={num_sensor} "
+                f"disagrees with the channel ranges "
+                f"{dict((a, len(c)) for a, c in axis_channels.items())} in sheet "
+                f"'{meta_sheet}' row {meta_row_num} of datasheet '{index.path}'."
+            )
+
+    # A missing row and an all-empty row both mean "not given".
+    def _channel_row(records, row_numbers):
+        arr = records.get(key)
+        if not arr:
+            return None, None
+        return arr, row_numbers[key]
+
+    z_arr, z_row_num = _channel_row(index.z_records, index.z_row_numbers)
+    x_arr, x_row_num = _channel_row(index.x_records, index.x_row_numbers)
+    distance_arr, distance_row_num = _channel_row(
+        index.distance_records, index.distance_row_numbers
     )
 
-    z_arr = index.z_records[key]
-    x_arr = index.x_records[key]
+    if index.layout == "template":
+        # Per-receiver values -> total-channel space (the contract of
+        # NormalizedMetadata / the sidecar JSON / dataset_loader).
+        z_arr = _expand_receiver_values(
+            z_arr, axis_channels, num_sensor, obs_id=obs_id,
+            sheet=_SHEET_Z, row=z_row_num, path=index.path,
+        )
+        distance_arr = _expand_receiver_values(
+            distance_arr, axis_channels, num_sensor, obs_id=obs_id,
+            sheet=_SHEET_DISTANCE, row=distance_row_num, path=index.path,
+        )
 
     # Per-channel arrays are indexed in total-channel space. A survey
     # may record several components per physical sensor (e.g. amenomiya:
     # 24 sensors x 2 components Y+Z = 48 channels), so the array length
     # is num_sensor * n_components (n_components >= 1). A length that is
-    # not a positive multiple of num_sensor, or z/x lengths that
+    # not a positive multiple of num_sensor, or arrays whose lengths
     # disagree, indicates a genuine data-entry error.
-    if len(z_arr) == 0 or len(z_arr) % num_sensor != 0:
-        raise ValueError(
-            f"Observation id '{obs_id}': sheet '{_SHEET_Z}' row "
-            f"{z_row_num} provides {len(z_arr)} non-null channel "
-            f"values, which is not a positive multiple of "
-            f"'{_HDR_NUM_SENSOR}'={num_sensor} in sheet '{_SHEET_META}' "
-            f"row {meta_row_num} of datasheet '{index.path}'."
-        )
-    if len(x_arr) != len(z_arr):
-        raise ValueError(
-            f"Observation id '{obs_id}': sheet '{_SHEET_X}' row "
-            f"{x_row_num} provides {len(x_arr)} non-null channel "
-            f"values, but sheet '{_SHEET_Z}' row {z_row_num} provides "
-            f"{len(z_arr)}; the per-channel arrays must share the same "
-            f"total-channel length in datasheet '{index.path}'."
-        )
+    total_channels: Optional[int] = None
+    total_sheet: Optional[str] = None
+    total_row: Optional[int] = None
+    for sheet, arr, row_num in (
+        (_SHEET_Z, z_arr, z_row_num),
+        (_SHEET_X, x_arr, x_row_num),
+    ):
+        if arr is None:
+            continue
+        if total_channels is None:
+            if len(arr) % num_sensor != 0:
+                raise ValueError(
+                    f"Observation id '{obs_id}': sheet '{sheet}' row "
+                    f"{row_num} provides {len(arr)} non-null channel "
+                    f"values, which is not a positive multiple of "
+                    f"'{_HDR_NUM_SENSOR}'={num_sensor} in sheet "
+                    f"'{meta_sheet}' row {meta_row_num} of datasheet "
+                    f"'{index.path}'."
+                )
+            total_channels, total_sheet, total_row = len(arr), sheet, row_num
+        elif len(arr) != total_channels:
+            raise ValueError(
+                f"Observation id '{obs_id}': sheet '{sheet}' row "
+                f"{row_num} provides {len(arr)} non-null channel "
+                f"values, but sheet '{total_sheet}' row {total_row} "
+                f"provides {total_channels}; the per-channel arrays must "
+                f"share the same total-channel length in datasheet "
+                f"'{index.path}'."
+            )
 
-    total_channels = len(z_arr)
-
-    # Optional 'distance' sheet override. Absence (sheet missing OR
-    # this obs_id missing from the sheet) is silent and yields None;
-    # presence is validated for per-channel length, matching the
-    # z_distance / x_distance contract.
-    distance_arr: Optional[Tuple[float, ...]]
-    if key in index.distance_records:
-        distance_arr = index.distance_records[key]
-        distance_row_num = index.distance_row_numbers[key]
-        if len(distance_arr) != total_channels:
+    if distance_arr is not None:
+        if total_channels is None:
+            if len(distance_arr) % num_sensor != 0:
+                raise ValueError(
+                    f"Observation id '{obs_id}': sheet '{_SHEET_DISTANCE}' "
+                    f"row {distance_row_num} provides {len(distance_arr)} "
+                    f"non-null channel values, which is not a positive "
+                    f"multiple of '{_HDR_NUM_SENSOR}'={num_sensor} in sheet "
+                    f"'{meta_sheet}' row {meta_row_num} of datasheet "
+                    f"'{index.path}'."
+                )
+        elif len(distance_arr) != total_channels:
             raise ValueError(
                 f"Observation id '{obs_id}': sheet '{_SHEET_DISTANCE}' "
                 f"row {distance_row_num} provides {len(distance_arr)} "
@@ -354,38 +521,39 @@ def get_record(
                 f"have total-channel length {total_channels} in "
                 f"datasheet '{index.path}'."
             )
-    else:
-        distance_arr = None
 
+    def _float(name: str, *, required: bool = False) -> Optional[float]:
+        return _coerce_float(
+            meta.get(name),
+            field=name,
+            obs_id=obs_id,
+            sheet=meta_sheet,
+            row=meta_row_num,
+            path=index.path,
+            required=required,
+        )
+
+    source = _float(_HDR_SOURCE, required=True)
+    sensor1 = _float(_HDR_SENSOR1)
+    interval = _float(_HDR_INTERVAL)
+
+    # 00_vocabulary.md §2 rule 3: interval & sensor1, or distance.
+    if distance_arr is None and (interval is None or sensor1 is None):
+        raise ValueError(
+            f"Observation id '{obs_id}' (sheet '{meta_sheet}' row "
+            f"{meta_row_num} of datasheet '{index.path}'): "
+            f"{MISSING_GEOMETRY_MESSAGE}"
+        )
+
+    unit = meta.get(_HDR_UNIT)
     return NormalizedMetadata(
         obs_id=meta.get(_HDR_NO),
         shot_method=meta.get(_HDR_SHOT_METHOD),
         condition=meta.get(_HDR_CONDITION),
         excdistance=meta.get(_HDR_EXCDISTANCE),
-        source_x=_coerce_float(
-            meta.get(_HDR_SOURCE_X),
-            field=_HDR_SOURCE_X,
-            obs_id=obs_id,
-            sheet=_SHEET_META,
-            row=meta_row_num,
-            path=index.path,
-        ),
-        sensor1_x=_coerce_float(
-            meta.get(_HDR_SENSOR1_X),
-            field=_HDR_SENSOR1_X,
-            obs_id=obs_id,
-            sheet=_SHEET_META,
-            row=meta_row_num,
-            path=index.path,
-        ),
-        interval=_coerce_float(
-            meta.get(_HDR_INTERVAL),
-            field=_HDR_INTERVAL,
-            obs_id=obs_id,
-            sheet=_SHEET_META,
-            row=meta_row_num,
-            path=index.path,
-        ),
+        source=source,
+        sensor1=sensor1,
+        interval=interval,
         num_sensor=num_sensor,
         x_chs_range=meta.get(_HDR_X_CHS),
         y_chs_range=meta.get(_HDR_Y_CHS),
@@ -396,6 +564,10 @@ def get_record(
         z_distance=z_arr,
         x_distance=x_arr,
         distance=distance_arr,
+        source_x=_float(_HDR_SOURCE_X),
+        source_z=_float(_HDR_SOURCE_Z),
+        unit=str(unit).strip() if unit is not None and str(unit).strip() else None,
+        fs=_float(_HDR_FS),
     )
 
 
@@ -437,25 +609,30 @@ def _index_meta_sheet(
 ) -> Tuple[Dict[str, Mapping[str, Any]], Dict[str, int]]:
     """Scan ``Sheet1`` once and return (records, row_numbers) maps.
 
-    ``records[obs_key]`` is a dict keyed by header name with the raw
-    cell value for each Sheet1 column. ``row_numbers[obs_key]`` is the
-    1-based row index in the source workbook (header row is row 1).
+    ``records[obs_key]`` is a dict keyed by **canonical** header name
+    (:data:`_HDR_ALIASES`) with the raw cell value for each recognized
+    Sheet1 column; unrecognized columns are ignored.
+    ``row_numbers[obs_key]`` is the 1-based row index in the source
+    workbook (header row is row 1).
     """
-    rows = ws.iter_rows(values_only=True)
+    header_row_num = _find_header_row(ws)
+    rows = ws.iter_rows(min_row=header_row_num, values_only=True)
     header = next(rows, None)
     if header is None:
         raise ValueError(
             f"Sheet '{ws.title}' in datasheet '{path}' is empty."
         )
 
-    header_to_idx = _build_header_index(ws.title, header, path)
+    header_to_idx = _resolve_header_aliases(
+        ws.title, _build_header_index(ws.title, header, path), path
+    )
     _check_required_headers(ws.title, header_to_idx, required_headers, path)
 
     no_idx = header_to_idx[_HDR_NO]
     records: Dict[str, Mapping[str, Any]] = {}
     row_numbers: Dict[str, int] = {}
 
-    for row_num, row in enumerate(rows, start=2):
+    for row_num, row in enumerate(rows, start=header_row_num + 1):
         if no_idx >= len(row):
             continue
         raw_no = row[no_idx]
@@ -483,11 +660,25 @@ def _index_dist_sheet(
     """Scan a distance sheet once and return (channel_arrays, row_numbers).
 
     Channels are read as the contiguous run ``ch1``, ``ch2``, ... and
-    truncated at the first column whose value is ``None``. The returned
-    tuple length therefore reflects the actual non-null run; the
-    ``num_sensor`` cross-check happens later in :func:`get_record`.
+    truncated at the first column whose value is ``None``. The run does
+    not stop at the last declared ``chN`` header: columns to its right
+    whose header cell is blank are read as ``chN+1``, ``chN+2``, ... (a
+    workbook may declare only ``ch1..ch24`` and still list 47 values in
+    an observation row). A column with any other header ends the run.
+    The returned tuple length therefore reflects the actual non-null run
+    of each observation row; the ``num_sensor`` cross-check happens later
+    in :func:`get_record`.
+
+    A non-``None`` cell that cannot be converted to ``float`` (e.g. a
+    stray text string) does **not** abort the load: it is logged as a
+    warning and recorded as ``nan`` instead, so the array length and the
+    ``num_sensor`` cross-check are unaffected. ``dataset_loader`` later
+    drops any total-channel index whose ``distance`` / ``x_distance`` /
+    ``z_distance`` value is ``nan`` from the waveform and per-channel
+    arrays, excluding that channel from the analysis entirely.
     """
-    rows = ws.iter_rows(values_only=True)
+    header_row_num = _find_header_row(ws)
+    rows = ws.iter_rows(min_row=header_row_num, values_only=True)
     header = next(rows, None)
     if header is None:
         raise ValueError(
@@ -520,7 +711,7 @@ def _index_dist_sheet(
     arrays: Dict[str, Tuple[float, ...]] = {}
     row_numbers: Dict[str, int] = {}
 
-    for row_num, row in enumerate(rows, start=2):
+    for row_num, row in enumerate(rows, start=header_row_num + 1):
         if no_idx >= len(row):
             continue
         raw_no = row[no_idx]
@@ -535,7 +726,9 @@ def _index_dist_sheet(
             )
 
         values = []
-        for ci in ch_indices:
+        for ch_num, ci in enumerate(
+            _dist_columns(header, ch_indices, len(row)), start=1
+        ):
             if ci >= len(row):
                 break
             v = row[ci]
@@ -544,15 +737,177 @@ def _index_dist_sheet(
             try:
                 values.append(float(v))
             except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"Sheet '{ws.title}' row {row_num} (observation id "
-                    f"{raw_no!r}) in datasheet '{path}': channel value "
-                    f"{v!r} is not convertible to float ({exc})."
-                ) from exc
+                _logger.warning(
+                    "Sheet '%s' row %s (observation id %r) in datasheet "
+                    "'%s': channel %s%d value %r is not convertible to "
+                    "float (%s); excluding this channel from the analysis.",
+                    ws.title, row_num, raw_no, path,
+                    _DIST_CHANNEL_PREFIX, ch_num, v, exc,
+                )
+                values.append(float("nan"))
         arrays[key] = tuple(values)
         row_numbers[key] = row_num
 
     return arrays, row_numbers
+
+
+def _dist_columns(
+    header: Tuple[Any, ...], ch_indices: list, row_len: int
+) -> Iterator[int]:
+    """Column indices of ``ch1..chN``, then of the blank-header columns
+    right of ``chN`` (up to ``row_len``)."""
+    yield from ch_indices
+    ci = ch_indices[-1] + 1
+    while ci < row_len:
+        cell = header[ci] if ci < len(header) else None
+        if cell is not None and str(cell).strip():
+            return
+        yield ci
+        ci += 1
+
+
+def _find_header_row(ws: Any) -> int:
+    """1-based row number of the sheet's header (first cell ``No``).
+
+    Legacy workbooks put the header in row 1; the template puts two rows of
+    explanations above it. Falls back to row 1 (the old behaviour) when no
+    ``No`` cell is found in the first :data:`_HEADER_SEARCH_ROWS` rows.
+    """
+    for row_num, row in enumerate(
+        ws.iter_rows(max_row=_HEADER_SEARCH_ROWS, values_only=True), start=1
+    ):
+        if row and isinstance(row[0], str) and row[0].strip() == _HDR_NO:
+            return row_num
+    return 1
+
+
+def _merge_source_sheet(
+    meta_records: Dict[str, Dict[str, Any]],
+    ws: Any,
+    path: Path,
+    *,
+    fields: Tuple[str, ...],
+) -> None:
+    """Copy ``fields`` from an auxiliary per-shot sheet into ``meta_records``.
+
+    Used for the template's ``source_x`` sheet (``source_x`` / ``source_z``).
+    Empty cells are skipped. A row whose ``No`` is not in the main sheet, or a
+    field already given on the main sheet, is a data-entry error.
+    """
+    records, rows = _index_meta_sheet(ws, path, (_HDR_NO,))
+    for key, record in records.items():
+        if key not in meta_records:
+            raise ValueError(
+                f"Sheet '{ws.title}' row {rows[key]} of datasheet '{path}': "
+                f"observation id {record.get(_HDR_NO)!r} is not on the main sheet."
+            )
+        target = meta_records[key]
+        for name in fields:
+            value = record.get(name)
+            if value is None or (isinstance(value, str) and not value.strip()):
+                continue
+            if target.get(name) is not None:
+                raise ValueError(
+                    f"Datasheet '{path}': '{name}' of observation id "
+                    f"{record.get(_HDR_NO)!r} is given on both the main sheet "
+                    f"and sheet '{ws.title}'; keep only one."
+                )
+            target[name] = value
+
+
+def _merge_legacy_source_sheet(
+    meta_records: Dict[str, Dict[str, Any]], ws: Any, path: Path
+) -> None:
+    """amenomiya-type legacy workbook: ``source`` sheet -> ``source``.
+
+    In these workbooks ``Sheet1``'s ``起振位置x`` holds the horizontal source
+    position computed by hand (before x_distance could be derived), so for
+    every row the ``source`` sheet covers, that value moves to ``source_x``
+    and the sheet's value becomes the arc-length ``source`` (2026-10-18 user
+    decision). Rows the sheet does not cover keep the Q7 reading
+    (``起振位置x`` = ``source``).
+    """
+    records, _ = _index_meta_sheet(ws, path, (_HDR_NO, _HDR_SOURCE))
+    for key, record in records.items():
+        arc = record.get(_HDR_SOURCE)
+        if key not in meta_records or arc is None:
+            continue
+        target = meta_records[key]
+        if target.get(_HDR_SOURCE_X) is None:
+            target[_HDR_SOURCE_X] = target.get(_HDR_SOURCE)
+        target[_HDR_SOURCE] = arc
+
+
+def _chs_indices(spec: Any) -> Tuple[int, ...]:
+    """1-based channel numbers of a channel-range cell (``"1-24"``, ``"1-24,30"``,
+    ``7``). Empty -> ``()``. This only counts / places receivers; the
+    authoritative range validation (against the SEG-2 file) stays in
+    ``src.io.dataset_loader._parse_chs_range``.
+    """
+    if spec is None or isinstance(spec, bool):
+        return ()
+    if isinstance(spec, (int, float)):
+        if float(spec) != int(spec) or int(spec) < 1:
+            raise ValueError(f"invalid channel number {spec!r}")
+        return (int(spec),)
+    text = str(spec).strip()
+    if not text:
+        return ()
+    out = []
+    for seg in text.split(","):
+        seg = seg.strip()
+        lo, sep, hi = seg.partition("-")
+        try:
+            a = int(lo)
+            b = int(hi) if sep else a
+        except ValueError as exc:
+            raise ValueError(f"invalid channel range {spec!r}") from exc
+        if a < 1 or b < a:
+            raise ValueError(f"invalid channel range {spec!r}")
+        out.extend(range(a, b + 1))
+    return tuple(out)
+
+
+def _expand_receiver_values(
+    values: Optional[Tuple[float, ...]],
+    axis_channels: Mapping[str, Tuple[int, ...]],
+    num_sensor: int,
+    *,
+    obs_id: Any,
+    sheet: str,
+    row: Optional[int],
+    path: Path,
+) -> Optional[Tuple[float, ...]]:
+    """Template per-receiver values -> total-channel space.
+
+    ``values[i]`` is receiver ``i+1``; every component's channel range gets
+    the same receiver values, so the result can be sliced by any component's
+    channel range like a legacy total-channel row. The ranges must cover
+    channels ``1..max`` without gaps (true of every datasheet in the repo).
+    """
+    if values is None:
+        return None
+    if len(values) != num_sensor:
+        raise ValueError(
+            f"Observation id '{obs_id}': sheet '{sheet}' row {row} of datasheet "
+            f"'{path}' gives {len(values)} receiver values, but the channel "
+            f"ranges have {num_sensor} receivers per component."
+        )
+    if not axis_channels:
+        return values
+    total = max(max(c) for c in axis_channels.values())
+    out: list = [None] * total
+    for channels in axis_channels.values():
+        for i, ch in enumerate(channels):
+            out[ch - 1] = values[i]
+    if any(v is None for v in out):
+        missing = [i + 1 for i, v in enumerate(out) if v is None]
+        raise ValueError(
+            f"Observation id '{obs_id}': the channel ranges leave channels "
+            f"{missing[:10]} unassigned in datasheet '{path}'; per-receiver "
+            f"sheets need ranges that cover 1..{total} without gaps."
+        )
+    return tuple(out)
 
 
 def _build_header_index(
@@ -573,6 +928,29 @@ def _build_header_index(
     return header_to_idx
 
 
+def _resolve_header_aliases(
+    sheet_name: str, header_to_idx: Mapping[str, int], path: Path
+) -> Dict[str, int]:
+    """Map Sheet1 headers to canonical names via :data:`_HDR_ALIASES`.
+
+    Raises :class:`ValueError` when a canonical name and one of its
+    aliases (or two aliases) are both present: which column is the true
+    value cannot be decided.
+    """
+    resolved: Dict[str, int] = {}
+    for canonical, aliases in _HDR_ALIASES.items():
+        found = [a for a in aliases if a in header_to_idx]
+        if len(found) > 1:
+            raise ValueError(
+                f"Sheet '{sheet_name}' in datasheet '{path}' has both "
+                f"{found!r} headers for '{canonical}' (columns "
+                f"{[header_to_idx[a] + 1 for a in found]}); keep only one."
+            )
+        if found:
+            resolved[canonical] = header_to_idx[found[0]]
+    return resolved
+
+
 def _check_required_headers(
     sheet_name: str,
     header_to_idx: Mapping[str, int],
@@ -581,9 +959,11 @@ def _check_required_headers(
 ) -> None:
     missing = [h for h in required if h not in header_to_idx]
     if missing:
+        accepted = [_HDR_ALIASES.get(h, (h,)) for h in missing]
         raise ValueError(
             f"Sheet '{sheet_name}' in datasheet '{path}' is missing "
-            f"required header(s): {missing}. Found headers: "
+            f"required header(s): {missing} (accepted names: {accepted}). "
+            f"Found headers: "
             f"{list(header_to_idx)[:20]}{'...' if len(header_to_idx) > 20 else ''}."
         )
 
@@ -614,9 +994,20 @@ def _coerce_num_sensor(
 
 
 def _coerce_float(
-    value: Any, *, field: str, obs_id: Any, sheet: str, row: int, path: Path
-) -> float:
-    if value is None:
+    value: Any,
+    *,
+    field: str,
+    obs_id: Any,
+    sheet: str,
+    row: int,
+    path: Path,
+    required: bool = True,
+) -> Optional[float]:
+    """Coerce a cell to float. Empty cells raise when ``required``, else
+    return ``None``; non-numeric values always raise."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        if not required:
+            return None
         raise ValueError(
             f"Observation id '{obs_id}': '{field}' is empty in sheet "
             f"'{sheet}' row {row} of datasheet '{path}'."

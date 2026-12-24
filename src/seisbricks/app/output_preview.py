@@ -134,7 +134,7 @@ def frame_content_key(frame: WaveformFrame) -> str:
         digest.update(str(contiguous.dtype).encode("utf-8"))
         digest.update(contiguous.tobytes())
     digest.update(frame.title.encode("utf-8"))
-    digest.update(repr((frame.interval, frame.source_x)).encode("utf-8"))
+    digest.update(repr((frame.interval, frame.source)).encode("utf-8"))
     return digest.hexdigest()
 
 

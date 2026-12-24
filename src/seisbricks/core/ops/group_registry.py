@@ -102,6 +102,16 @@ class GroupContext:
     (``plan41.md`` §5.3)。重い処理をここに書かないこと。
     """
 
+    report_event: Any = None
+    """Optional ``Callable[[RunLogEvent], None]`` (``core/ops/run_events.py``)。
+
+    実行ログ (画面下部のドック) へ送るイベントの受け口 (plan53 D-20)。
+    executor が stage の start / cached / done を、op が段階 (``PhaseEvent``)
+    を任意に送る。``None`` (既定) なら何も送らない。**同期呼び出し**で、
+    ``report_progress`` と同じく重い処理をここに書かないこと。fingerprint
+    には入らない。
+    """
+
 
 @runtime_checkable
 class GroupOp(Protocol):

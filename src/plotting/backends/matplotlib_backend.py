@@ -109,7 +109,7 @@ fk_image
     `interval` (default: 1.0) — Panel 2 の wiggle 振幅スケーリングと xlim 自動計算に使用。
     Panel 2 (地震波形) は `_seismogram_impl` と同一の wiggle 描画で、
     `spacing` (default: 0.8) / `fill` (default: True) / `xlabel` (default: "Distance [m]") /
-    `ylabel` (default: "Time [s]") / `xmin` / `xmax` / `source_x` (default: None) を
+    `ylabel` (default: "Time [s]") / `xmin` / `xmax` / `source` (default: None) を
     kwargs 経由で上書き可能 (seismogram と同一の既定値)。
 
 attenuation_energy
@@ -130,6 +130,8 @@ _reflection_image_impl
     `num_ticks` (default: 8) — x 軸の目盛り数。
     `dense_x` / `hm_dense` — 地表ライン描画用データ。
     `xmin` / `xmax` / `ymin` / `ymax` — 軸範囲の明示指定。
+    `xlabel` (default: "distance [m]"、plot_x_as_distance=False なら "CMP position") /
+    `ylabel` (default: "Elevation [m]") — kwargs 経由で上書き可能 (None は渡さない前提)。
 
 _cmp_impl
     `color` (default: "black") — トレースの色。
@@ -164,7 +166,9 @@ import numpy as np
 from matplotlib.colors import ListedColormap
 from matplotlib.patches import Rectangle
 
+from .._compat import _renamed_kwarg
 from ..backend_base import PlotterBase
+from src.io.params import interp_extrap, interp_extrap_array
 from ..results import MatplotlibBackendResult
 
 # f-k 図で「振幅算出に採用されなかった領域」を覆う半透明オーバーレイ (fk_image)
@@ -267,7 +271,7 @@ class MatplotlibPlotter(PlotterBase):
         t_sec: np.ndarray,
         interval: float,
         distance: np.ndarray | None,
-        source_x: float | None,
+        source: float | None,
         spacing: float,
         fill: bool,
         show: bool,
@@ -320,9 +324,9 @@ class MatplotlibPlotter(PlotterBase):
                 )
 
         # 起振点ライン
-        if source_x is not None:
+        if source is not None:
             ax.axvline(
-                x=source_x, color="red", linestyle="--", lw=0.8, label="source line"
+                x=source, color="red", linestyle="--", lw=0.8, label="source line"
             )
 
         # 軸設定
@@ -614,6 +618,94 @@ class MatplotlibPlotter(PlotterBase):
         self._finalize(fig, save_name, show, close=kw.get("close", True))
         return _result
 
+    def _sh_avo_curve_impl(
+        self,
+        theta,
+        r_hat,
+        side,
+        used,
+        fit_curve,
+        true_curve,
+        info,
+        *,
+        title=None,
+        theta_max=60.0,
+        save_name=None,
+        show=False,
+        **kw,
+    ):
+        """Reflection-amplitude estimate vs incidence angle for one (CMP, horizon)."""
+        theta = np.asarray(theta, float)
+        r_hat = np.asarray(r_hat, float)
+        side = np.asarray(side)
+        used = np.asarray(used, bool)
+        fig, ax = plt.subplots(figsize=kw.get("figsize", (7, 4.8)))
+
+        lim = info.get("max_angle_deg", np.inf)
+        if np.isfinite(lim) and lim < theta_max:
+            ax.axvspan(lim, theta_max, color="0.88", zorder=0, label="beyond max angle")
+        for sd, mk, nm in ((-1, "o", "left branch"), (1, "^", "right branch")):
+            sel = side == sd
+            if not np.any(sel):
+                continue
+            ok = sel & used
+            out = sel & ~used
+            ax.plot(theta[ok], r_hat[ok], mk, color="k", ms=5, ls="none", label=f"{nm} (used)")
+            if np.any(out):
+                ax.plot(theta[out], r_hat[out], mk, mfc="w", mec="k", ms=5, ls="none",
+                        label=f"{nm} (excluded)")
+        if fit_curve is not None:
+            ax.plot(*fit_curve, "-", color="C3", lw=1.6, label="best fit")
+        if true_curve is not None:
+            ax.plot(*true_curve, "--", color="C0", lw=1.4, label="true R")
+        ax.axhline(0.0, color="0.5", lw=0.6)
+
+        ymin = ax.get_ylim()[0]
+        tz = info.get("theta_z_deg", np.nan)
+        if tz is not None and np.isfinite(tz) and tz <= theta_max:
+            ax.axvline(tz, color="C2", lw=1.0, ls=":")
+            ax.text(tz, ymin, f" θz ({info.get('theta_z_method', '')})", color="C2",
+                    va="bottom", ha="left", fontsize=8, rotation=90)
+        tc = info.get("theta_c_deg", np.nan)
+        tc_note = ""
+        if tc is not None and np.isfinite(tc):
+            if tc <= theta_max:
+                ax.axvline(tc, color="C1", lw=1.0, ls="-.")
+                ax.text(tc, ymin, " θc", color="C1", va="bottom", ha="left", fontsize=8, rotation=90)
+            else:
+                tc_note = f"θc = {tc:.1f}° (out of range)"
+
+        br, rr = info.get("beta_ratio"), info.get("rho_ratio")
+        lines = [f"type: {info.get('label', '')}"]
+        if br is not None:
+            lines.append(f"β2/β1 = {br:.3f}")
+            lines.append("ρ2/ρ1 = — (unconstrained)" if info.get("rho_unconstrained")
+                         else f"ρ2/ρ1 = {rr:.3f}")
+        if tc_note:
+            lines.append(tc_note)
+        ax.text(0.30, 0.78, "\n".join(lines), transform=ax.transAxes, fontsize=9,
+                va="top", ha="left", bbox=dict(fc="w", ec="0.6", alpha=0.9))
+        if not info.get("amplitude_preserving", True):
+            ax.text(0.5, 1.01, "amplitude_preserving = False: amplitudes not reliable",
+                    transform=ax.transAxes, color="r", fontsize=9, ha="center", va="bottom")
+
+        ax.set_xlim(0.0, theta_max)
+        ax.set_xlabel("incidence angle [deg]")
+        ax.set_ylabel("estimated R (signed)")
+        ax.grid(True, alpha=0.4)
+        if title:
+            ax.set_title(title, pad=20 if not info.get("amplitude_preserving", True) else 6)
+        ax.legend(fontsize=7, loc="upper left", bbox_to_anchor=(0.0, 1.0))
+        plt.tight_layout()
+        _result = MatplotlibBackendResult(
+            backend_name="matplotlib",
+            plot_type="sh_avo_curve",
+            figure=fig,
+            axes=[ax],
+        )
+        self._finalize(fig, save_name, show, close=kw.get("close", True))
+        return _result
+
     def fk_image(
         self,
         F2d: np.ndarray,
@@ -663,7 +755,7 @@ class MatplotlibPlotter(PlotterBase):
             ``spacing`` (既定 0.8), ``fill`` (既定 True),
             ``ylabel`` (既定 "Time [s]"), ``xmin`` / ``xmax``
             (既定は ``dist`` の min/max ± ``interval/spacing``),
-            ``source_x`` (既定 None、指定時のみ震源ラインを描画)。
+            ``source`` (既定 None、指定時のみ震源ラインを描画。旧名 ``source_x`` も可)。
 
         Notes
         -----
@@ -717,7 +809,10 @@ class MatplotlibPlotter(PlotterBase):
         spacing = kw.pop("spacing", 0.8)
         fill = kw.pop("fill", True)
         ylabel = kw.pop("ylabel", "time [s]")
-        source_x = kw.pop("source_x", None)
+        source = _renamed_kwarg(
+            kw.pop("source", None), kw.pop("source_x", None),
+            old="source_x", new="source",
+        )
 
         n_traces = data.shape[0]
         t_sec = (
@@ -750,9 +845,9 @@ class MatplotlibPlotter(PlotterBase):
                     alpha=0.8,
                 )
 
-        if source_x is not None:
+        if source is not None:
             axes[1].axvline(
-                x=source_x, color="red", linestyle="--", lw=0.8, label="source line"
+                x=source, color="red", linestyle="--", lw=0.8, label="source line"
             )
 
         merge = interval * 1.0 / spacing
@@ -1042,15 +1137,24 @@ class MatplotlibPlotter(PlotterBase):
         )
         ax.invert_yaxis()
 
-        ax.set_xlabel("distance [m]" if plot_x_as_distance else "CMP position")
+        ax.set_xlabel(
+            kw.get(
+                "xlabel", "distance [m]" if plot_x_as_distance else "CMP position"
+            )
+        )
         _xmin = x_range.min() if xmin is None else xmin
         _xmax = x_range.max() if xmax is None else xmax
         xticks = np.linspace(_xmin, _xmax, num_ticks)
         ax.set_xticks(xticks)
         ax.set_xticklabels([f"{x:.1f}" for x in xticks])
 
-        ax.set_ylabel("Elevation [m]")
-        y_area = elev_axis.max() - elev_axis.min()
+        ax.set_ylabel(kw.get("ylabel", "Elevation [m]"))
+        # ymin/ymax が両方指定されたときは、その範囲を目盛り計算の基準にする
+        if ymin is not None and ymax is not None:
+            y_lo, y_hi = min(ymin, ymax), max(ymin, ymax)
+        else:
+            y_lo, y_hi = elev_axis.min(), elev_axis.max()
+        y_area = y_hi - y_lo
         base = (
             0.0005 if y_area < 0.01
             else 0.005
@@ -1065,8 +1169,8 @@ class MatplotlibPlotter(PlotterBase):
             if y_area < 100
             else 10.0
         )
-        y_min = np.floor(elev_axis.min() / base) * base
-        y_max = np.ceil(elev_axis.max() / base) * base
+        y_min = np.floor(y_lo / base) * base
+        y_max = np.ceil(y_hi / base) * base
         yticks = np.arange(y_min, y_max + base, base)
         ax.set_ylim([y_min, y_max])
         ax.set_yticks(yticks)
@@ -1438,12 +1542,15 @@ class MatplotlibPlotter(PlotterBase):
         # --- NaN mask for above-surface cells (topography overlay only) ---
         if _z_dist is not None:
             _dist     = kw.get("distance")
-            _source_x = kw.get("source_x")
+            _source = kw.get("source_x")
             _grid_x0  = float(kw.get("grid_x0", 0.0))
 
             row_z    = _datum - (np.arange(grid_nz) + 0.5) * grid_dz   # (nz,)
             col_dist = _grid_x0 + (np.arange(grid_nx) + 0.5) * grid_dx  # (nx,)
-            surf_z   = np.interp(col_dist, _dist, _z_dist)               # (nx,)
+            # K7-a: 震源マーカー (src_z_plot) と同じ規則でそろえる ——
+            # 片方だけクランプだと、受振器列外の震源が masked 領域の
+            # 外に浮いて見える。
+            surf_z   = interp_extrap_array(col_dist, _dist, _z_dist)               # (nx,)
             above    = row_z[:, np.newaxis] > surf_z[np.newaxis, :]      # (nz, nx)
 
             init_vel_masked  = initial_velocity.astype(float).copy()
@@ -1455,7 +1562,7 @@ class MatplotlibPlotter(PlotterBase):
             cmap_masked.set_bad(alpha=0.0)
             _cmap_vel = cmap_masked
         else:
-            _dist = _source_x = _grid_x0 = None
+            _dist = _source = _grid_x0 = None
             init_vel_masked  = initial_velocity
             final_vel_masked = final_velocity
             _cmap_vel = cmap_velocity
@@ -1514,11 +1621,12 @@ class MatplotlibPlotter(PlotterBase):
 
         # --- topography overlay (velocity panels only) ---
         if _z_dist is not None:
-            # _dist / _source_x / _grid_x0 already resolved in NaN mask block above
+            # _dist / _source / _grid_x0 already resolved in NaN mask block above
 
             dist_plot  = _dist - _grid_x0
-            src_x_plot = float(_source_x) - _grid_x0
-            src_z_plot = float(np.interp(float(_source_x), _dist, _z_dist))
+            src_x_plot = float(_source) - _grid_x0
+            # K7-a: 受振器列外は端勾配で外挿する (00_vocabulary.md §3.2)。
+            src_z_plot = interp_extrap(float(_source), _dist, _z_dist)
 
             x_dense = np.linspace(_dist.min(), _dist.max(), 300)
             z_dense = np.interp(x_dense, _dist, _z_dist)

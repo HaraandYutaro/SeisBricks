@@ -1,5 +1,5 @@
 """``GroundModel.geometry`` auto-generation for group analyses
-(prompt6.md タスク8, docs/ui/sensor_geometry_schema.md §3/§4).
+(prompt6.md タスク8, specs/ui/sensor_geometry_schema.md §3/§4).
 
 Schema §4 is explicit that the derived geometry must come from the
 **chain-output** ``SensorGeometry``, not from the raw ``ShotDataRef``:

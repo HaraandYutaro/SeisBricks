@@ -15,9 +15,10 @@ What *is* reused is the data contract, which is the part that matters:
 * the title's ``[i/n]`` is the existing ``data_index``/``n_data``
   convention (1-based, ``matplotlib_backend``'s ``f"[{data_index}/{n_data}]"``);
 * the cross-section inset resolves its coordinates by
-  ``_resolve_manual_pick_geometry``'s rule — receiver x from ``x_distance``
-  first then ``distance``, and the source in *whichever of those coordinate
-  systems was used*.
+  the tomography grid's rule (``resolve_line_geometry``) — horizontal when
+  ``x_distance`` or ``z_distance`` is given (``x_distance`` estimated from arc
+  length and elevation when absent), arc length ``distance`` only for a flat
+  line, and the source in *that same* coordinate system.
 
 ``Go`` emits :attr:`picksAccepted`; ``cancel`` / ``×`` emit nothing at all,
 which is what makes the "cancel issues no ``ApplyOverride``" acceptance
@@ -40,6 +41,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.seisbricks.app.waveform_frame import WaveformFrame
+from src.io.params import interp_extrap
 from src.seisbricks.core.model.ids import LaneId
 from src.seisbricks.ui.output.pick_overlay import (
     INTERP_PEN,
@@ -296,9 +298,9 @@ class PickDialog(QDialog):
 class _CrossSectionInset(QWidget):
     """The survey-line cross-section strip (existing GUI's右上 inset).
 
-    Coordinates come from ``_resolve_manual_pick_geometry``'s rule, applied
-    by the caller: receivers from ``x_distance`` (else ``distance``) and the
-    source in *that same* coordinate system. Purely informational — when
+    Coordinates come from the tomography grid's rule (``resolve_line_geometry``
+    / ``geometry_bridge.line_coordinates``), applied by the caller: receivers
+    and the source in one coordinate system. Purely informational — when
     the geometry cannot be resolved the widget hides itself rather than
     drawing an axis with no data, which is what the existing backend does.
     """
@@ -351,7 +353,9 @@ class _CrossSectionInset(QWidget):
             symbolBrush=(60, 160, 220),
         )
         if source_x is not None:
-            source_z = float(np.interp(float(source_x), self._sensor_x, z))
+            # K7-a: 受振器列外は端勾配で外挿する。matplotlib 版の inset
+            # (_manual_pick_geometry_inset) と挙動をそろえる。
+            source_z = interp_extrap(float(source_x), self._sensor_x, z)
             self._plot.plot(
                 [float(source_x)],
                 [source_z],

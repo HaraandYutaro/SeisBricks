@@ -156,6 +156,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from ..backend_base import PlotterBase
+from src.io.params import interp_extrap, interp_extrap_array
 from ..results import PlotlyBackendResult
 
 
@@ -364,7 +365,7 @@ class PlotlyPlotter(PlotterBase):
         t_sec: np.ndarray,
         interval: float,
         distance: np.ndarray | None,
-        source_x: float | None,
+        source: float | None,
         spacing: float,
         fill: bool,
         show: bool,
@@ -415,9 +416,9 @@ class PlotlyPlotter(PlotterBase):
                         tr = go.Scattergl(**{k: v for k, v in tr.to_plotly_json().items() if k != "type"})
                     fig.add_trace(tr)
 
-        if source_x is not None:
+        if source is not None:
             fig.add_vline(
-                x=source_x,
+                x=source,
                 line=dict(color="red", dash="dash", width=1),
                 annotation_text="src",
                 annotation_position="top",
@@ -623,6 +624,9 @@ class PlotlyPlotter(PlotterBase):
 
     
 
+    def _sh_avo_curve_impl(self, *args, **kw):
+        raise NotImplementedError("PlotlyPlotter does not implement the SH AVO curve figure yet.")
+
     def _backscatter_distribution_image_impl(
         self,
         distance: np.ndarray,
@@ -782,7 +786,12 @@ class PlotlyPlotter(PlotterBase):
         xticks = np.linspace(_xmin, _xmax, num_ticks)
         ticktext_x = [f"{x:.1f}" for x in xticks]
 
-        y_area = elev_axis.max() - elev_axis.min()
+        # ymin/ymax が両方指定されたときは、その範囲を目盛り計算の基準にする
+        if ymin is not None and ymax is not None:
+            y_lo, y_hi = min(ymin, ymax), max(ymin, ymax)
+        else:
+            y_lo, y_hi = elev_axis.min(), elev_axis.max()
+        y_area = y_hi - y_lo
         base = (
             1.0
             if y_area < 10
@@ -792,8 +801,8 @@ class PlotlyPlotter(PlotterBase):
             if y_area < 100
             else 10.0
         )
-        y_min_calc = np.floor(elev_axis.min() / base) * base
-        y_max_calc = np.ceil(elev_axis.max() / base) * base
+        y_min_calc = np.floor(y_lo / base) * base
+        y_max_calc = np.ceil(y_hi / base) * base
         yticks = np.arange(y_min_calc, y_max_calc + base, base)
         ticktext_y = [f"{y:.1f}" for y in yticks]
 
@@ -1391,12 +1400,15 @@ class PlotlyPlotter(PlotterBase):
 
         if _z_dist is not None:
             _dist     = kw.get("distance")
-            _source_x = kw.get("source_x")
+            _source = kw.get("source_x")
             _grid_x0  = float(kw.get("grid_x0", 0.0))
 
             row_z    = _datum - (np.arange(grid_nz) + 0.5) * grid_dz
             col_dist = _grid_x0 + (np.arange(grid_nx) + 0.5) * grid_dx
-            surf_z   = np.interp(col_dist, _dist, _z_dist)
+            # K7-a: 震源マーカー (src_z_plot) と同じ規則でそろえる ——
+            # 片方だけクランプだと、受振器列外の震源が masked 領域の
+            # 外に浮いて見える。
+            surf_z   = interp_extrap_array(col_dist, _dist, _z_dist)
             above    = row_z[:, np.newaxis] > surf_z[np.newaxis, :]
 
             init_vel_masked  = initial_velocity.astype(float).copy()
@@ -1404,7 +1416,7 @@ class PlotlyPlotter(PlotterBase):
             init_vel_masked[above]  = np.nan
             final_vel_masked[above] = np.nan
         else:
-            _dist = _source_x = _grid_x0 = None
+            _dist = _source = _grid_x0 = None
             init_vel_masked  = initial_velocity
             final_vel_masked = final_velocity
 
@@ -1503,8 +1515,9 @@ class PlotlyPlotter(PlotterBase):
 
         if _z_dist is not None:
             dist_plot  = _dist - _grid_x0
-            src_x_plot = float(_source_x) - _grid_x0
-            src_z_plot = float(np.interp(float(_source_x), _dist, _z_dist))
+            src_x_plot = float(_source) - _grid_x0
+            # K7-a: 受振器列外は端勾配で外挿する (00_vocabulary.md §3.2)。
+            src_z_plot = interp_extrap(float(_source), _dist, _z_dist)
 
             x_dense = np.linspace(_dist.min(), _dist.max(), 300)
             z_dense = np.interp(x_dense, _dist, _z_dist)

@@ -33,7 +33,7 @@ class OpContext:
 
     ``geometry`` is the current upstream ``SensorGeometry`` for this lane at
     this point in the chain (``None`` if unavailable — ops must tolerate
-    that; see docs/ui/sensor_geometry_schema.md §2 "どちらも無い" branch).
+    that; see specs/ui/sensor_geometry_schema.md §2 "どちらも無い" branch).
     ``override`` is a per-block manual override value (prompt6 territory;
     always ``None`` until a later prompt starts populating it) included here
     so its shape doesn't need to change when that lands.

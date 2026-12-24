@@ -1,6 +1,6 @@
 [project]
 name = "seisbricks-free"
-version = "0.1.0"
+version = "0.2.0"
 description = "SeisBricks free edition: seismic data processing and surface-wave analysis"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -15,6 +15,7 @@ dependencies = [
     "pyside6",
     "pyqtgraph",
     "pydantic",
+    "psutil",
 ]
 
 [build-system]

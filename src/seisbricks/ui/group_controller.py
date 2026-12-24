@@ -24,14 +24,18 @@ started it is rolled back and the failing stage is named
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import uuid
-from typing import Any, Callable, Iterable, Sequence
+import warnings
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 import numpy as np
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QWidget
 
 from src.seisbricks.adapters.dispersion_preview import make_profile_fn
+from src.seisbricks.adapters.geometry_bridge import line_coordinates
 from src.seisbricks.adapters.group_ops import build_group_registry
 from src.seisbricks.app.axis_resolution import (
     block_axis_for,
@@ -76,9 +80,19 @@ from src.seisbricks.core.ops.group_registry import (
     GroupOpRegistry,
     ShotInput,
 )
+from src.seisbricks.core.ops.run_events import (
+    PhaseEvent,
+    PhaseSpec,
+    RunBegin,
+    RunEnd,
+    WarningEvent,
+    resolve_phases,
+)
 from src.seisbricks.ui.output.pick_dialog import PickDialog
 from src.seisbricks.ui.output.pick_overlay import PickOverlay
 from src.seisbricks.edition import extra_group_controller_mixins
+
+logger = logging.getLogger(__name__)
 
 PickDialogFactory = Callable[..., PickDialog]
 
@@ -95,6 +109,30 @@ prompt10 (edition の表示) と合わせて確定する。
 
 def _new_id() -> str:
     return uuid.uuid4().hex
+
+
+@contextlib.contextmanager
+def forward_warnings(sink: Callable[[str], None]) -> Iterator[None]:
+    """実行中に出た警告の文言を ``sink`` にも送る (plan53 D-21)。
+
+    フィルタは変えない (``simplefilter`` を呼ばない)。元の
+    ``warnings.showwarning`` は**必ず**呼ぶので、標準エラー・診断ログ・
+    ``pytest.warns`` の記録は今までどおり。``catch_warnings()`` に入るので、
+    モジュールごとの「一度出した警告」の記録は Run のたびに新しくなる。
+    """
+    previous = warnings.showwarning
+
+    def _show(message, category, filename, lineno, file=None, line=None):
+        try:
+            sink(str(message))
+        except Exception:  # noqa: BLE001 - ログの失敗で警告の本来の経路を止めない
+            logger.exception("警告の実行ログへの送出に失敗しました")
+        finally:
+            previous(message, category, filename, lineno, file, line)
+
+    with warnings.catch_warnings():
+        warnings.showwarning = _show
+        yield
 
 
 class GroupControllerBase(QObject):
@@ -117,6 +155,14 @@ class GroupControllerBase(QObject):
     ``desc`` は解析ブロックの表示名 (``_analysis_name``)。**同期実行中に
     同一スレッドで飛ぶ** ので、受け手は重い処理をしてはいけない
     (``plan41.md`` §5.3)。
+    """
+
+    runLogEvent = Signal(str, object)
+    """(block_id, RunLogEvent) —— 実行ログ (画面下部のドック) へ送るイベント。
+
+    ``core/ops/run_events.py`` の ``RunBegin`` / ``StageEvent`` /
+    ``PhaseEvent`` / ``WarningEvent`` / ``RunEnd``。同期実行中に同一
+    スレッドで飛ぶので、受け手は重い処理をしてはいけない (plan53 D-20)。
     """
 
     cautionsRaised = Signal(list)
@@ -475,6 +521,15 @@ class GroupControllerBase(QObject):
 
         self.analysisStarted.emit(str(block_id))
         shots = self.shots_for(group)
+        self._emit_log(
+            block_id,
+            RunBegin(
+                analysis_name=self._analysis_name(block_id),
+                group_name=str(group.name),
+                n_shots=len(shots),
+                phases=self._log_phases(block),
+            ),
+        )
         report = self.executor.check_ports(
             block,
             resolve_source=self._resolve_source,
@@ -500,6 +555,7 @@ class GroupControllerBase(QObject):
             self.analysisProgress.emit(
                 str(block_id), int(done), int(total), progress_desc
             )
+            self._emit_log(block_id, PhaseEvent(done=int(done), total=int(total)))
 
         ctx = GroupContext(
             block_id=block_id,
@@ -507,14 +563,18 @@ class GroupControllerBase(QObject):
             shots=tuple(shots),
             upstream=upstream_values,
             report_progress=_report,
+            report_event=lambda event: self._emit_log(block_id, event),
         )
-        run = self.executor.run(
-            block,
-            ctx,
-            report=report,
-            shot_fingerprints=self._shot_fingerprints(group),
-            upstream_fingerprints=upstream_fps,
-        )
+        with forward_warnings(
+            lambda text: self._emit_log(block_id, WarningEvent(text))
+        ):
+            run = self.executor.run(
+                block,
+                ctx,
+                report=report,
+                shot_fingerprints=self._shot_fingerprints(group),
+                upstream_fingerprints=upstream_fps,
+            )
         previous = self.results.get(block_id)
         self.results[block_id] = run
         if run.ok:
@@ -530,8 +590,31 @@ class GroupControllerBase(QObject):
         self._discard_analysis_caches(block_id)
         if not run.ok:
             self.errorRaised.emit(self.failure_message(block, run))
+        self._emit_log(
+            block_id,
+            RunEnd(
+                ok=run.ok,
+                error=run.error or "",
+                failed_stage=run.failed_stage,
+            ),
+        )
         self.analysisFinished.emit(str(block_id), run)
         return run
+
+    # -- 実行ログ (plan53) --------------------------------------------------
+    def _emit_log(self, block_id: BlockId | str, event: Any) -> None:
+        """``runLogEvent`` を送る。受け手の失敗で解析を止めない。"""
+        try:
+            self.runLogEvent.emit(str(block_id), event)
+        except Exception:  # noqa: BLE001 - ログは解析の本筋ではない
+            logger.exception("実行ログのイベント送出に失敗しました")
+
+    def _log_phases(self, block: AnalysisBlock) -> tuple[PhaseSpec, ...]:
+        """その解析ブロックの段階列。宣言が無ければ stage ごとの既定の段階。"""
+        op = self.group_registry.get(block.op_id)
+        declare = getattr(op, "log_phases", None)
+        declared = declare() if callable(declare) else None
+        return resolve_phases(declared, block.stages)
 
     # -- 世代交代した stage 結果の解放 -----------------------------------
     @staticmethod
@@ -869,7 +952,16 @@ class GroupControllerBase(QObject):
             value = getattr(value, f"{view}_section", None)
             if value is None:
                 return None
-        return build_section_frame(value, name=self._analysis_name(block_id))
+        name = self._analysis_name(block_id)
+        if view == "reflection":
+            diagnosis = getattr(run.value, "picking_diagnosis", None)
+            if (
+                isinstance(diagnosis, dict)
+                and diagnosis.get("inversion_applicable") is False
+            ):
+                # 全線型: 1D 逆解析の前提が崩れている可能性を題に残す。
+                name = f"{name}［1D 逆解析は適用外の可能性］"
+        return build_section_frame(value, name=name)
 
     def section_views_for(self, block_id: BlockId | str) -> list[str]:
         """``block_id`` の結果が持つビュー名の一覧 (T4 が読む, plan30 §13 (8))。
@@ -886,6 +978,8 @@ class GroupControllerBase(QObject):
         views = ["reflection"]
         if getattr(run.value, "stacking_velocity_section", None) is not None:
             views.append("stacking_velocity")
+        if getattr(run.value, "wavelength_section", None) is not None:
+            views.append("wavelength")
         return views
 
     def preview_state_for(self, block_id: BlockId | str) -> PreviewState:
@@ -1273,13 +1367,11 @@ class GroupControllerBase(QObject):
             return None
 
     def _pick_geometry(self, lane_id: LaneId) -> dict[str, Any]:
-        """``_resolve_manual_pick_geometry``'s rule, on a ``SensorGeometry``.
+        """The tomography grid's rule (``resolve_line_geometry``), on a ``SensorGeometry``.
 
-        The existing helper reads ``x_distance`` first, then ``distance``,
-        and picks the source in *that same* coordinate system.
-        ``SensorGeometry`` has already made that choice — it records which
-        system it is in as ``coordinate_system.horizontal`` — so the rule
-        here is to honour it rather than re-derive it.
+        Receivers and the source come out in one coordinate system: horizontal
+        when the geometry is horizontal or carries elevations (``channels.z``),
+        arc length only for a flat line. See ``geometry_bridge.line_coordinates``.
         """
         run = self.studio.last_run
         result = run.results.get(lane_id) if run is not None else None
@@ -1289,20 +1381,7 @@ class GroupControllerBase(QObject):
             geometry = lane.data.geometry if lane is not None else None
         if geometry is None:
             return {"x": None, "z": None, "source": None}
-
-        x = np.asarray(geometry.channels.x, dtype=float)
-        z = (
-            np.asarray(geometry.channels.z, dtype=float)
-            if geometry.channels.z is not None
-            else np.zeros_like(x)
-        )
-        if z.shape != x.shape:
-            z = np.zeros_like(x)
-        horizontal = geometry.coordinate_system.horizontal
-        source = geometry.source.x if horizontal == "x" else geometry.source.s
-        if source is None:
-            source = geometry.source.s if horizontal == "x" else geometry.source.x
-        return {"x": x, "z": z, "source": source}
+        return line_coordinates(geometry)
 
     # =============================================================== タスク7
     def save(self, path: str) -> str:

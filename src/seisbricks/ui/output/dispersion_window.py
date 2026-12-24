@@ -86,12 +86,22 @@ _PICK_COLOR = (255, 255, 0)  # _DEFAULT_PICK_COLOR = "yellow"
 _PICK_WIDTH = 1.3  # _DEFAULT_PICK_LINE_WIDTH
 _PICK_EDGE_COLOR = (0, 0, 0)  # _DEFAULT_PICK_EDGECOLOR = "black"
 _PICK_SYMBOL = "o"  # _DEFAULT_PICK_MARKER
+_HIGH_C_COLOR = (255, 0, 0)  # レポート図 7.11 と同じ赤の下向き三角
+_HIGH_C_SYMBOL = "t"  # pyqtgraph の 't' = 下向き三角
+_HIGH_C_SIZE = 8
 _PICK_SYMBOL_SIZE = 6  # _DEFAULT_PICK_SIZE = 30 (面積) ≒ 直径 6 px
 _BAND_COLOR = (0, 255, 255)  # _DEFAULT_BAND_COLOR = "cyan"
 _BAND_WIDTH = 1.0  # _DEFAULT_BAND_LINE_WIDTH
 _BAND_SHADE = (0, 0, 0, 89)  # _DEFAULT_BAND_SHADE_COLOR/ALPHA = black / 0.35
 _PREVIEW_COLOR = (255, 165, 0)  # _DEFAULT_PREVIEW_COLOR = "orange"
 _PREVIEW_WIDTH = 1.6  # _DEFAULT_PREVIEW_LINE_WIDTH
+# 理論分散曲線は matplotlib 版に対応する定数が無いので新たに選んだ色:
+# seismic の青・白・赤とも、ピックの黄・補間のオレンジとも重ならない緑。
+_THEORY_COLOR = (0, 200, 0)
+_THEORY_WIDTH = 2.0
+
+THEORY_NOTE = "緑の実線 = 理論分散曲線 (Haskell 法)"
+"""理論曲線を描いているときだけ判定の 1 行に添える凡例。"""
 
 MIN_VALID_POINTS = 8
 """p.6 の警告のしきい値。mixin の ``qc_min_valid_points`` の既定と同じ。"""
@@ -161,18 +171,28 @@ class DispersionPickingWindow(QDialog):
         self.title_label.setFont(title_font)
         root.addWidget(self.title_label, 0, 0, 1, 2)
 
+        # -- 判定の要約と残差 RMS: タイトル (2 行) には触れず、別の 1 行にする
+        self.diagnosis_label = QLabel("", self)
+        self.diagnosis_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.diagnosis_label.setWordWrap(True)
+        diagnosis_font = QFont(self.diagnosis_label.font())
+        diagnosis_font.setPointSizeF(max(diagnosis_font.pointSizeF(), 9.0))
+        self.diagnosis_label.setFont(diagnosis_font)
+        self.diagnosis_label.setVisible(False)
+        root.addWidget(self.diagnosis_label, 1, 0, 1, 2)
+
         # -- 中央メイン: 分散イメージ
         self.plot_container = QWidget(self)
         container_layout = QVBoxLayout(self.plot_container)
         container_layout.setContentsMargins(0, 0, 0, 0)
         self.image_view = ImageFrameView(self.plot_container, cmap=CMAP)
         container_layout.addWidget(self.image_view)
-        root.addWidget(self.plot_container, 1, 0)
+        root.addWidget(self.plot_container, 2, 0)
 
         # -- 右上: 1D Vs プレビュー
         self.vs_profile = VsProfileView(self)
         self.vs_profile.setFixedWidth(RIGHT_COLUMN_WIDTH)
-        root.addWidget(self.vs_profile, 1, 1)
+        root.addWidget(self.vs_profile, 2, 1)
 
         # -- 下段: 表示モード = TargetBar / 編集モード = 3 ボタン
         self.bottom_stack = QStackedWidget(self)
@@ -181,14 +201,14 @@ class DispersionPickingWindow(QDialog):
         self.bottom_stack.addWidget(self.target_bar)
         self.bottom_stack.addWidget(self._build_edit_buttons())
         self.bottom_stack.setFixedHeight(self.target_bar.minimumHeight() + 8)
-        root.addWidget(self.bottom_stack, 2, 0)
+        root.addWidget(self.bottom_stack, 3, 0)
 
         # -- 右下: コマンド列
-        root.addWidget(self._build_command_column(), 2, 1)
+        root.addWidget(self._build_command_column(), 3, 1)
 
         root.setColumnStretch(0, 1)
         root.setColumnStretch(1, 0)
-        root.setRowStretch(1, 1)
+        root.setRowStretch(2, 1)
 
         # -- 左右端の ◁ / ▷ (GatherPreviewWindow と同じ見た目)
         self.prev_button = arrow_button(self, PREV_LABEL, "1 つ小さい target")
@@ -295,6 +315,9 @@ class DispersionPickingWindow(QDialog):
         self._preview_item = pg.PlotDataItem(
             pen=pg.mkPen(_PREVIEW_COLOR, width=_PREVIEW_WIDTH), connect="finite"
         )
+        self._theory_item = pg.PlotDataItem(
+            pen=pg.mkPen(_THEORY_COLOR, width=_THEORY_WIDTH)
+        )
         self._pick_item = pg.PlotDataItem(
             pen=pg.mkPen(_PICK_COLOR, width=_PICK_WIDTH, style=Qt.PenStyle.DashLine),
             symbol=_PICK_SYMBOL,
@@ -302,6 +325,16 @@ class DispersionPickingWindow(QDialog):
             symbolBrush=pg.mkBrush(_PICK_COLOR),
             symbolPen=pg.mkPen(_PICK_EDGE_COLOR, width=0.4),
         )
+        # 判定則に当たった点 (argmax が高速度側に出た点)。クリックは奪わない。
+        self._high_c_item = pg.ScatterPlotItem(
+            symbol=_HIGH_C_SYMBOL,
+            size=_HIGH_C_SIZE,
+            brush=pg.mkBrush(_HIGH_C_COLOR),
+            pen=pg.mkPen(_PICK_EDGE_COLOR, width=0.4),
+            pxMode=True,
+        )
+        self._high_c_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self._high_c_item.setAcceptHoverEvents(False)
         # z 順は matplotlib 側の zorder をそのまま写す (2 / 3 / 3.5 / 4)。
         for item, z in (
             (self._axis_lo_curve, 1),
@@ -311,7 +344,9 @@ class DispersionPickingWindow(QDialog):
             (self._band_lo_curve, 3),
             (self._band_hi_curve, 3),
             (self._preview_item, 3.5),
+            (self._theory_item, 3.8),
             (self._pick_item, 4),
+            (self._high_c_item, 5),
         ):
             item.setZValue(z)
             plot.addItem(item, ignoreBounds=True)
@@ -385,9 +420,11 @@ class DispersionPickingWindow(QDialog):
         self.target_bar.set_index(index)
         self._load_pick_edit(index)
         self._draw_band(index)
+        self._draw_theory(index)
         self._refresh_overlays()
         self._update_buttons()
         self._update_title()
+        self._update_diagnosis()
         self._update_profile()
         self.indexChanged.emit(index)
 
@@ -561,6 +598,43 @@ class DispersionPickingWindow(QDialog):
         f, c = self.points
         self._pick_item.setData(f, c)
         self._preview_item.setData(*self._preview_curve(f, c))
+        self._refresh_high_c()
+
+    def _refresh_high_c(self) -> None:
+        """判定則に当たった点 (赤の下向き三角) を、表示中の target に合わせる。"""
+        points = None
+        if self.series is not None and self._index is not None:
+            points = self.series.high_c_points_at(self._index)
+        if points is None:
+            self._high_c_item.setData([], [])
+            return
+        self._high_c_item.setData(points[0], points[1])
+
+    def _draw_theory(self, index: int) -> None:
+        """逆解析モデルの理論分散曲線 (緑の実線)。無い target では消す。
+
+        ピック編集では動かない —— 次の ``Run`` までは直近の逆解析の曲線。
+        """
+        theory = self.series.theory_at(index) if self.series is not None else None
+        if theory is None:
+            self._theory_item.setData([], [])
+            return
+        self._theory_item.setData(theory[0], theory[1])
+
+    def _update_diagnosis(self) -> None:
+        """タイトル直下の 1 行: 判定の要約、表示中 target の残差 RMS、理論曲線の凡例。"""
+        text = ""
+        if self.series is not None and self._index is not None:
+            parts = [self.series.diagnosis_text()]
+            rms = self.series.rms_at(self._index)
+            if rms is not None:
+                parts.append(f"残差 RMS = {rms:.1f} m/s")
+            theory = self.series.theory_at(self._index)
+            if theory is not None:
+                parts.append(THEORY_NOTE + ("" if theory[2] else "（未収束）"))
+            text = "／".join(part for part in parts if part)
+        self.diagnosis_label.setText(text)
+        self.diagnosis_label.setVisible(bool(text))
 
     def _preview_curve(
         self, f: np.ndarray, c: np.ndarray
@@ -735,21 +809,11 @@ class DispersionPickingWindow(QDialog):
         return self._settings_popover
 
     def _on_save_image(self) -> None:
-        path, chosen = QFileDialog.getSaveFileName(
-            self, "分散イメージを画像として保存", "", "PNG (*.png);;SVG (*.svg)"
-        )
-        if not path:
-            return
-        try:
-            self.save_image(
-                path, svg="svg" in chosen.lower() or path.lower().endswith(".svg")
-            )
-        except Exception as error:  # noqa: BLE001 - 握り潰さず利用者に出す
-            QMessageBox.warning(self, "保存に失敗しました", str(error))
+        self.pg_toolbar.prompt_save_image(caption="分散イメージを画像として保存")
 
-    def save_image(self, path: str, *, svg: bool = False) -> None:
+    def save_image(self, path: str, *, svg: bool = False, also_pdf: bool = False) -> None:
         """``PgToolbar`` の同名処理をそのまま呼ぶ。"""
-        self.pg_toolbar.save_image(path, svg=svg)
+        self.pg_toolbar.save_image(path, svg=svg, also_pdf=also_pdf)
 
     def _on_save_data(self) -> None:
         path, _chosen = QFileDialog.getSaveFileName(

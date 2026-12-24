@@ -556,7 +556,7 @@ class GroupDispersion(PlotterWrapperMixin):
         分散曲線を描画する。3層構造 (wrapper → base → impl) に乗せるため、
         PlotterWrapperMixin.dispersion_image() に委譲する。
 
-        source_x / sensor1_x は定義できない。d_maxdiff は 最大オフセットとする。
+        source / sensor1_x は定義できない。d_maxdiff は 最大オフセットとする。
         nyquist / *max-wavelength 補助線を正確に描くには別途設定が必要
         """
         self._ensure_plotter()
@@ -576,7 +576,7 @@ class GroupDispersion(PlotterWrapperMixin):
             show=show,
             interval=interval,
             Num_sensor=num_sensor,
-            source_x=None,
+            source=None,
             sensor1_x=None,
             d_maxdiff=maxdiff,
             mode="frequency-velocity",

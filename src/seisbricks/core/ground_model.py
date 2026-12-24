@@ -1,6 +1,6 @@
 """GroundModel / DerivedGeometry (prompt2.md タスク5).
 
-``DerivedGeometry`` is ``docs/ui/sensor_geometry_schema.md`` §3: a *saved
+``DerivedGeometry`` is ``specs/ui/sensor_geometry_schema.md`` §3: a *saved
 derived value*, generated once from one or more chain-output-side
 ``SensorGeometry`` (§4 — never from the raw ``ShotDataRef`` side, because
 ops like ``TraceEditor.remove`` change the geometry mid-chain) plus the grid
@@ -8,7 +8,7 @@ granularity an analysis op declares. It is not itself an input.
 
 ``GroundModel`` is the array + that derived geometry + enough bookkeeping
 (``input_axis``, ``preprocess``) to round-trip through both an npz file and
-``src.inversion.fwi.model.VelocityModel2D`` without inventing a third
+the FWI side's ``VelocityModel2D`` without inventing a third
 coordinate convention (schema §3 "変換規約").
 """
 
@@ -20,6 +20,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from src.io.params import interp_extrap, interp_extrap_array
+
 from src.seisbricks.core.model.geometry import SensorGeometry
 
 Range = tuple[float, float]
@@ -28,7 +30,7 @@ Point = tuple[float, float]
 
 @dataclass(frozen=True)
 class DerivedGeometry:
-    """docs/ui/sensor_geometry_schema.md §3."""
+    """specs/ui/sensor_geometry_schema.md §3."""
 
     x_range: Range
     z_range: Range
@@ -116,14 +118,19 @@ class DerivedGeometry:
         zs_unique = np.array(
             [zs_arr[np.isclose(xs_arr, xu, atol=1e-6)].mean() for xu in xs_unique]
         )
-        surface_z = np.interp(x_centers, xs_unique, zs_unique)
+        # K7-a: 規則 5 の両端はクランプではなく端区間の勾配で外挿する
+        # (00_vocabulary.md §3.2 / sensor_geometry_schema.md §3)。
+        surface_z = interp_extrap_array(x_centers, xs_unique, zs_unique)
 
         for geometry in geometries:
             if geometry.source.x is None:
                 continue
             source_z = geometry.source.z
             if source_z is None:
-                source_z = float(np.interp(geometry.source.x, xs_unique, zs_unique))
+                # 規則 6: surface_z と同じ補間曲線上の値を採る。
+                source_z = interp_extrap(
+                    geometry.source.x, xs_unique, zs_unique
+                )
             source_positions.append((geometry.source.x, source_z))
 
         return cls(

@@ -13,7 +13,7 @@ two look like the same plot:
 * per-trace ``x = spacing_array[i] + data[i] * ratio``, ``y = t_sec``, with
   ``space = spacing * max|data|`` and ``ratio = interval / space``
 * positive-lobe fill
-* red dashed source line at ``source_x``
+* red dashed source line at ``source``
 * ``xlim = [min(spacing) - merge, max(spacing) + merge]``,
   ``merge = interval / spacing``
 * time increasing downwards
@@ -30,7 +30,7 @@ Two departures, both for speed at 96ch × 10k samples (prompt3.md 受け入れ�
   along y, so the factor it computes is meaningless (measured: 980, i.e. 32
   points per trace). ``PlotItem.addItem`` also overwrote the per-item
   setting with the PlotItem's own default, so it had never been in effect
-  — see ``docs/ui/plans/plan44.md`` §4.4 for the measurement.
+  — see ``archive/finished_tasks/ui/plans/plan44.md`` §4.4 for the measurement.
   ``_redecimate`` re-runs on a vertical zoom or a resize, which is what
   actually makes the outlines view-aware.
 """
@@ -192,6 +192,14 @@ class WiggleView(QWidget):
         置くので、内側は消す —— 出しっぱなしだと題が 2 つ出るうえ、
         prompt26 の「描画パレットのタイトル設定」と喧嘩する。"""
 
+    def export_skip_items(self) -> tuple[object, ...]:
+        """画像保存 (``figure_capture``) が重ね描きとして写さない自前アイテム。
+
+        曲線と塗りは画面の縦の画素数に合わせて間引いてあるので、保存は
+        ``frame`` の全サンプルから描き直す (plan52 D-9)。
+        """
+        return (*self._curves, self._fill_item, self._source_line, self._stale_label)
+
     def set_title_enabled(self, enabled: bool) -> None:
         """プロット内の題を出す/消す。消す側は ``setTitle(None)`` なので
         ``titleLabel`` ごと隠れ、縦の場所も取らない。"""
@@ -306,8 +314,8 @@ class WiggleView(QWidget):
         else:
             self._fill_item.setVisible(False)
 
-        if frame.source_x is not None:
-            self._source_line.setPos(frame.source_x)
+        if frame.source is not None:
+            self._source_line.setPos(frame.source)
             self._source_line.setVisible(True)
         else:
             self._source_line.setVisible(False)

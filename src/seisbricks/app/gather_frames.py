@@ -170,7 +170,7 @@ class GatherSeries:
             # (``build_waveform_frame`` と同じ規則を使い回す)。
             spacing_array=_resolve_spacing_array(offsets, n_traces, self.interval),
             interval=self.interval,
-            source_x=None,
+            source=None,
             horizontal="offset",
             title=self.title_for(index),
             name=self.name,

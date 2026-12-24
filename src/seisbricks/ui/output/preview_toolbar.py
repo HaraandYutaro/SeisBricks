@@ -19,6 +19,8 @@ p.2 左欄の思想は 1 行である ——「**できるだけ見えるコマ�
    を出すだけで、書くのは ``StudioController`` である —— 窓は
    ``ExecutionResult`` を持っていない (``PickDialog`` と同じ分離);
 5. ``画像を保存`` …… **緑背景・白文字・大きめ**で右下 (p.2 赤字)。
+6. ``ジオメトリ`` …… ``表示形式`` の下。既定は非表示で、単ショット波形窓
+   だけが出す (prompt51)。
 
 ``×`` は**作らない**。窓枠の × があるので 2 つ要らない (p.2 の図でも
 右上に 1 つだけ)。
@@ -141,6 +143,13 @@ class PreviewToolbar(QWidget):
     sectionViewSelected = Signal(str)
     """v10 p.6: 断面結果窓で見せる中身が切り替わった (``"reflection"`` など)。"""
 
+    geometryRequested = Signal()
+    """``ジオメトリ`` ボタンが押された (prompt51)。
+
+    押した本人は何も描かない —— 材料 (``GeometryFrame``) を持っているのは
+    ``WaveformWindow`` で、それを別窓 (``GeometryWindow``) に渡すのも
+    ``WaveformWindow`` の仕事である (軸ボタンと同じ分離)。"""
+
     def __init__(
         self, view: Any, *, window: QWidget, parent: QWidget | None = None
     ) -> None:
@@ -155,6 +164,10 @@ class PreviewToolbar(QWidget):
         self._current_display: DisplayFormat = "waveform"
         self._section_mode = False
         """断面窓 (v9 p.3) か。既定は偽 = 従来どおりの波形プレビュー。"""
+        self._geometry_offered = False
+        """``set_geometry_available`` が一度でも呼ばれたか (prompt51 D4)。
+
+        呼ばれていない窓 (断面窓 2 種) では見出し・ボタンを常に隠す。"""
         self._palette_display_format: DisplayFormat | None = None
         """v10 p.3/p.5: ``描画パレット`` が出す形式を断面既定より優先する。
 
@@ -217,6 +230,26 @@ class PreviewToolbar(QWidget):
             self._display_buttons[fmt] = button
         self._sync_display_checked()
 
+        # prompt51: 「表示形式」の**直下**に「ジオメトリ」。既定は非表示
+        # (D4) —— 単ショット波形窓だけが set_geometry_available を呼ぶ。
+        self.geometry_label = QLabel("ジオメトリ", self)
+        layout.addWidget(self.geometry_label)
+
+        self.geometry_container = QWidget(self)
+        geometry_layout = QVBoxLayout(self.geometry_container)
+        geometry_layout.setContentsMargins(0, 0, 0, 0)
+        geometry_layout.setSpacing(0)
+        layout.addWidget(self.geometry_container)
+
+        self.geometry_button = QPushButton("ジオメトリ", self.geometry_container)
+        self.geometry_button.setCheckable(False)
+        self.geometry_button.setStyleSheet(_AXIS_BUTTON_STYLE)
+        self.geometry_button.setToolTip("センサー・震源の位置と地表面を表示する")
+        self.geometry_button.clicked.connect(self.geometryRequested.emit)
+        geometry_layout.addWidget(self.geometry_button)
+
+        self._sync_geometry_visibility()
+
         layout.addStretch(1)
 
         # v10 p.6: 断面結果窓の「反射断面 / NMOスタック速度分布」。
@@ -272,6 +305,28 @@ class PreviewToolbar(QWidget):
         self.axis_container.setVisible(not self._section_mode)
         self.display_label.setVisible(not self._section_mode)
         self.display_container.setVisible(not self._section_mode)
+        self._sync_geometry_visibility()
+
+    # -- ジオメトリ (prompt51) --------------------------------------------
+    def set_geometry_available(self, available: bool, *, reason: str = "") -> None:
+        """``ジオメトリ`` の可否。呼ばれた窓だけ見出し・ボタンを出す (D4)。
+
+        材料 (``GeometryFrame``) が無いとき (未実行・測線が矛盾) は
+        ``データの保存`` と同じく、押せるように見せたまま disabled にし、
+        tooltip に理由を出す。
+        """
+        self._geometry_offered = True
+        self.geometry_button.setEnabled(bool(available))
+        if reason:
+            self.geometry_button.setToolTip(reason)
+        elif available:
+            self.geometry_button.setToolTip("センサー・震源の位置と地表面を表示する")
+        self._sync_geometry_visibility()
+
+    def _sync_geometry_visibility(self) -> None:
+        visible = self._geometry_offered and not self._section_mode
+        self.geometry_label.setVisible(visible)
+        self.geometry_container.setVisible(visible)
 
     def section_mode(self) -> bool:
         """断面窓の右列になっているか。"""

@@ -10,6 +10,14 @@ DISPLAY_NAME = "SeisBricks"
 LOG_FILE_NAME = "seisbricks.log"
 
 
+class SingleExtras:
+    """Type-checker stand-in for extra_single_mixins() (none in this edition)."""
+
+
+class GroupExtras:
+    """Type-checker stand-in for extra_group_mixins() (none in this edition)."""
+
+
 def extra_single_mixins() -> tuple[type, ...]:
     return ()
 
