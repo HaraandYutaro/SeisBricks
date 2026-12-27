@@ -62,8 +62,16 @@ import numpy as np
 from src.inversion.rayleigh.engine.base import InversionEngine
 from src.inversion.rayleigh.engine.damped_lsq import DampedLeastSquaresEngine
 from src.inversion.rayleigh.forward.base import RayleighForwardSolver
+from src.inversion.rayleigh.forward.fixed_top import FixedTopLayerSolver
 from src.inversion.rayleigh.forward.toy import ToyForwardSolver
-from src.inversion.rayleigh.init_model import build_default_init_model
+from src.inversion.rayleigh.init_model import (
+    INIT_VS_RULES,
+    apply_third_wavelength_vs,
+    build_default_init_model,
+    split_at_boundaries,
+    suppress_lateral_outliers,
+)
+from src.inversion.rayleigh.vp_rho import VP_RULES, attach_vp_rule
 from src.inversion.rayleigh.misfit.base import DispersionMisfit
 from src.inversion.rayleigh.misfit.weighted_l2 import WeightedL2Misfit
 from src.inversion.rayleigh.model import (
@@ -92,7 +100,11 @@ from src.inversion.rayleigh.picking_ridge import (
     RidgeBranch,
     energetic_band,
     enforce_cmp_consistency,
+    follows_segment,
+    slower_below,
+    slowest_segment,
     track_fundamental,
+    trim_steep_ends,
 )
 from src.inversion.rayleigh.section import Pseudo2DSectionBuilder
 from src.plotters.manual_pick_plotter import piecewise_linear_extrapolate
@@ -168,19 +180,13 @@ def _longest_true_run(mask: np.ndarray) -> np.ndarray:
     return out
 
 
-def _lazy_lci_engine_cls():
-    """LCIEngine を遅延 import で返す (scipy.sparse 依存の遅延読込のため)。"""
-    from src.inversion.rayleigh.engine.lci import LCIEngine
-    return LCIEngine
-
-
 def _lazy_lci_damped_engine_cls():
-    """DampedLCIEngine を遅延 import で返す (LCIEngine と同じ理由)。
+    """DampedLCIEngine を遅延 import で返す (scipy.sparse 依存の遅延読込のため)。
 
     研究側 ``research_rayleigh2d`` の減衰 LCI の 1 対 1 の写し
     (``src/inversion/rayleigh/engine/lci_damped.py``)。旧 ``LCIEngine`` は
-    減衰なしで早期停止する欠陥があるため、``mode="auto"`` / ``"lci_damped"``
-    はこちらを使う。
+    減衰なしで早期停止する欠陥があるため、``"lci"`` を含むすべての LCI の
+    mode / engine 名でこちらを使う。
     """
     from src.inversion.rayleigh.engine.lci_damped import DampedLCIEngine
     return DampedLCIEngine
@@ -213,7 +219,7 @@ def _lazy_niching_pso_engine_cls():
 
 _ENGINE_REGISTRY = {
     "damped_lsq": DampedLeastSquaresEngine,
-    "lci": _lazy_lci_engine_cls,  # callable (lazy)
+    "lci": _lazy_lci_damped_engine_cls,  # callable (lazy)。計算は lci_damped と同じ
     "lci_damped": _lazy_lci_damped_engine_cls,  # callable (lazy)
     "niching_pso": _lazy_niching_pso_engine_cls,  # callable (lazy)
     "grid_search": _lazy_grid_search_engine_cls,  # callable (lazy)
@@ -238,10 +244,27 @@ _PICKING_MODES = ("recommended", "ridge", "ridge_cmp", "auto", "manual")
 _RIDGE_SCANS = ("f", "k")
 
 #: rayleigh_inversion の mode の値 (D-10)。
-_INVERSION_MODES = ("auto", "independent", "lci", "lci_damped")
+_INVERSION_MODES = ("auto", "independent", "lci_damped")
+
+#: layer_boundaries を渡したとき、鉛直の平滑化 alpha_v に掛ける係数。層が境目で区切られて
+#: いるので、層と層の Vs の差をならす必要がない (計算波形 12 通りで決めた)。
+BOUNDARY_SMOOTHING_FACTOR = 0.03
+
+#: 使う境目の深さの上限 (最長波長の中央値に対する比)。
+BOUNDARY_MAX_DEPTH_RATIO = 0.75
+
+#: 旧名 "lci" を使ったときの警告。計算は同じなので読み替えて続ける。
+_LCI_ALIAS_MESSAGE = (
+    "'lci' は 'lci_damped' に統合されました。'lci_damped' を使ってください"
+)
 
 #: mode="auto" で減衰 LCI に解決する型 (insufficient は independent)。
 _LCI_CLASSES = (CLASS_NONE, CLASS_LOCALIZED, CLASS_FULL_LINE, CLASS_UNKNOWN)
+
+
+def _median_max_wavelength(picks_list: Sequence[PickedDispersionCurve]) -> float:
+    """CMP ごとの最長波長 [m] の中央値。"""
+    return float(np.median([np.max(p.c / p.f) for p in picks_list]))
 
 
 def _rms_summary(
@@ -535,19 +558,21 @@ class RayleighInversion(PlotterWrapperMixin):
         picks: List[PickedDispersionCurve],
         init_models: Optional[List[LayeredEarthModel]] = None,
         *,
-        lambda_v: float = 1.0,
-        lambda_h: float = 1.0,
+        lambda_v: Optional[float] = None,
+        lambda_h: Optional[float] = None,
         forward: Union[str, RayleighForwardSolver] = "thomson_haskell",
         misfit: Union[str, DispersionMisfit] = "weighted_l2",
         n_layers: int = 10,
         sensitivitycutoff: Optional[float] = None,  # noqa: ARG002 (kept for API parity)
-        engine: str = "lci",
+        engine: str = "lci_damped",
+        exclude: Sequence[int] = (),
+        progress: Optional[ProgressCallback] = None,
         **engine_opts,
     ) -> LCIProfileResult:
         """全 K CMP の同時逆解析 (Laterally Constrained Inversion)。
 
         rayleigh_vs_inversion_profile (各 CMP 独立 1D inversion) とは別に、
-        本メソッドは LCIEngine を用いて全 CMP を結合した目的関数を解く。
+        本メソッドは DampedLCIEngine を用いて全 CMP を結合した目的関数を解く。
         隣接 CMP 間の Vs 列方向への滑らかさ拘束により、
         地質学的整合性のとれた 2D 構造を得る。
 
@@ -560,10 +585,12 @@ class RayleighInversion(PlotterWrapperMixin):
         init_models : list[LayeredEarthModel] or None
             各 CMP の初期モデル。None の場合 picks[0] から共通モデルを生成し
             各 CMP に独立コピーを渡す (層厚 h の整合を保証するため)。
-        lambda_v : float
-            垂直ラフネス正則化重み (>= 0)。
-        lambda_h : float
-            横方向 (CMP 間) スムージング正則化重み (>= 0)。
+        lambda_v : float or None, default None
+            垂直ラフネス正則化重み (>= 0)。None なら自動 (``alpha_v`` と
+            ヤコビアンのノルムから決める)。
+        lambda_h : float or None, default None
+            横方向 (CMP 間) スムージング正則化重み (>= 0)。None なら自動
+            (自動の λv の ``lambda_h_ratio`` 倍)。
             0 に近づけると独立 1D inversion (DampedLSQ pseudo-2D) と同等になる。
         forward, misfit : str or instance
             inversion core への dispatch。
@@ -571,15 +598,20 @@ class RayleighInversion(PlotterWrapperMixin):
             init_models 省略時の初期モデル層数。
         sensitivitycutoff : float or None
             API 互換のためのみ受ける (LCI は section を直接返さない)。
-        engine : {"lci", "lci_damped"}, default "lci"
-            ``"lci"`` (既定) は従来の ``LCIEngine`` (``lambda_v`` / ``lambda_h``
-            をそのまま使う。挙動は従来どおり)。``"lci_damped"`` は
-            ``DampedLCIEngine`` (減衰 LCI。``lambda_v`` / ``lambda_h`` は使わず、
-            ``engine_opts`` の ``alpha_v`` / ``lambda_h_ratio`` から
-            ヤコビアンのノルムで無次元化した重みを自動で決める)。
+        engine : "lci_damped"
+            ``DampedLCIEngine`` (減衰 LCI)。重みは ``engine_opts`` の ``alpha_v`` /
+            ``lambda_h_ratio`` からヤコビアンのノルムで無次元化して自動で決める。
+            旧名 ``"lci"`` も受けるが、同じ計算なので警告する。
+        exclude : sequence of int, default ()
+            解かずに除く CMP の番号。結果は ``metadata["excluded"]`` が True で、
+            モデルは初期モデルのまま。
+        progress : callable or None, default None
+            外側反復が受理されるたびに
+            ``progress("inversion", it, max_iter, joint_rms=...)`` を呼ぶ。
+            既定 ``None`` では呼ばない。callback の例外は握りつぶさない。
         **engine_opts
-            engine に転送する option (max_iter, rms_tol, use_sparse 等。
-            ``"lci_damped"`` では alpha_v, lambda_h_ratio も)。
+            engine に転送する option (max_iter, rms_tol, use_sparse,
+            alpha_v, lambda_h_ratio 等)。
 
         Returns
         -------
@@ -608,30 +640,34 @@ class RayleighInversion(PlotterWrapperMixin):
                 tmpl.copy_with_vs(tmpl.vs.copy()) for _ in range(K)
             ]
 
-        if engine not in ("lci", "lci_damped"):
-            raise ValueError(
-                f"engine must be 'lci' or 'lci_damped'; got {engine!r}"
-            )
+        if engine == "lci":
+            warnings.warn(_LCI_ALIAS_MESSAGE, FutureWarning, stacklevel=2)
+            engine = "lci_damped"
+        if engine != "lci_damped":
+            raise ValueError(f"engine must be 'lci_damped'; got {engine!r}")
 
         fwd_obj = _resolve_forward(forward)
         mis_obj = _resolve_misfit(misfit)
         _, engine_cls = _resolve_engine_cls(engine)
 
-        if engine == "lci_damped":
-            # 減衰 LCI は λv・λh をヤコビアンから自動で決める (alpha_v / lambda_h_ratio)
-            eng = engine_cls(forward=fwd_obj, misfit=mis_obj, **engine_opts)
-        else:
-            eng = engine_cls(
-                forward=fwd_obj,
-                misfit=mis_obj,
-                lambda_v=lambda_v,
-                lambda_h=lambda_h,
-                **engine_opts,
+        eng = engine_cls(
+            forward=fwd_obj,
+            misfit=mis_obj,
+            lambda_v=lambda_v,
+            lambda_h=lambda_h,
+            **engine_opts,
+        )
+        run_kwargs = {}
+        if progress is not None:
+            run_kwargs["on_iter"] = lambda it, total, **info: notify(
+                progress, "inversion", it, total, **info
             )
         result = eng.run_profile(
             cmp_x=cmp_x,
             picks=list(picks),
             init_models=list(init_models),
+            exclude=exclude,
+            **run_kwargs,
         )
         result.metadata["forward_name"] = (
             forward if isinstance(forward, str) else type(fwd_obj).__name__
@@ -664,7 +700,7 @@ class RayleighInversion(PlotterWrapperMixin):
         n_layers: int = 10,
         vp_vs_ratio: float = float(np.sqrt(3.0)),
         rho: float = 2000.0,
-        mode: Literal["auto", "independent", "lci", "lci_damped"] = "auto",
+        mode: Literal["auto", "independent", "lci_damped"] = "auto",
         method: Literal["haskell", "wavelength"] = "haskell",
         forward: Union[str, RayleighForwardSolver] = "thomson_haskell",
         misfit: Union[str, DispersionMisfit] = "weighted_l2",
@@ -672,8 +708,8 @@ class RayleighInversion(PlotterWrapperMixin):
         max_iter: int = 50,
         rms_tol: float = 0.5,
         lambda0: float = 1e-3,
-        lambda_v: float = 1.0,
-        lambda_h: float = 1.0,
+        lambda_v: Optional[float] = None,
+        lambda_h: Optional[float] = None,
         sensitivitycutoff: Optional[float] = None,
         confidence_normalization: str = "per_cmp",
         depth_fraction: float = 0.5,
@@ -690,15 +726,20 @@ class RayleighInversion(PlotterWrapperMixin):
         picking_mode: str = "recommended",
         cut_nyquist: Optional[bool] = None,
         lambda_h_ratio: Optional[float] = None,
-        alpha_v: float = 1e-2,
+        alpha_v: float = 0.1,
         picks_override: Optional[Dict[float, Dict[str, Any]]] = None,
         basement_vs: Optional[float] = None,
         ridge_scan: Literal["f", "k"] = "f",
         progress: Optional[ProgressCallback] = None,
+        vp_rule: Literal["fixed", "ratio", "empirical"] = "fixed",
+        init_vs_rule: Literal["linear", "third_wavelength"] = "linear",
+        trim_picks: Optional[bool] = None,
+        pavement_thickness: Optional[float] = None,
+        pavement_vs: Optional[float] = None,
+        layer_boundaries: Optional[Sequence[float]] = None,
     ) -> Union[
         Pseudo2DVsSection,
         RayleighInversionResult,
-        LCIProfileResult,
         Dict[str, Any],
     ]:
         """Rayleigh 波 Vs 逆解析を 1 メソッドで完結させる一元化 API。
@@ -749,9 +790,6 @@ class RayleighInversion(PlotterWrapperMixin):
               Niching PSO (Zhang et al. 2023)。多峰性に強く微分不要だが、
               1 CMP あたり数百〜数千回の forward を要するため最も遅い。
               複数の等価解を明示的に取り出したいときに使う。
-          ``"lci"``
-              ``mode="lci"`` で自動選択される横方向拘束同時逆解析。
-              本引数で直接指定する必要はない。
           ``mode`` が ``"lci_damped"`` に解決したとき (``mode="auto"`` の既定を
           含む) は ``engine`` を無視して ``DampedLCIEngine`` を使う (警告あり)。
 
@@ -767,16 +805,15 @@ class RayleighInversion(PlotterWrapperMixin):
             無ければ型の対応 (none 0.1、localized 1、full_line 10、unknown 1)。
         ``"lci_damped"``
             減衰 LCI (``DampedLCIEngine``。研究側の写し)。λh/λv は
-            ``lambda_h_ratio``、None なら 1.0。単一 target では ``ValueError``。
+            ``lambda_h_ratio``、None なら 1.0。単一 target では ``ValueError``
+            (1 点だけなら ``"independent"``)。``lambda_v`` / ``lambda_h`` で重みを
+            物理単位のまま指定できる (None なら自動)。
             CMP ごとの結果を ``Pseudo2DSectionBuilder`` で断面にして
             ``Pseudo2DVsSection`` を返す (independent と同じ引数。D-11)。
             LCI の要約は ``section.metadata["lci"]``。
         ``"independent"``
             CMP ごとに独立な 1D 逆解析 (従来の既定)。
-        ``"lci"``
-            旧 ``LCIEngine`` (``lambda_v`` / ``lambda_h``)。挙動・戻り値
-            (``LCIProfileResult``) は従来どおり。減衰が無く早期に停止する
-            欠陥があるため、新しい呼び出しでは ``"lci_damped"`` を使う。
+        旧名 ``"lci"`` は ``"lci_damped"`` に読み替えて警告する (計算も戻り値も同じ)。
 
         推奨する使い分け:
           - まず ``method="wavelength"`` で「データが何を支持しているか」を見る
@@ -904,7 +941,7 @@ class RayleighInversion(PlotterWrapperMixin):
             (初期曲線 = auto-pick + QC 結果)。
             未知値は ``ValueError`` を送出する。
         mode : str, default "auto"
-            ``"auto"`` (既定) / ``"lci_damped"`` / ``"independent"`` / ``"lci"``。
+            ``"auto"`` (既定) / ``"lci_damped"`` / ``"independent"``。
             上の「逆解析の方式」を参照。未知値は ``ValueError``。
         cut_nyquist : bool or None, default None
             分散画像生成時に空間波数帯外の成分をゼロ化するか
@@ -962,7 +999,7 @@ class RayleighInversion(PlotterWrapperMixin):
         lambda_h_ratio : float or None, default None
             減衰 LCI の横方向の平滑化の強さ λh/λv (正)。与えれば型の対応より優先。
             ``mode="lci_damped"`` で None なら 1.0。
-        alpha_v : float, default 1e-2
+        alpha_v : float, default 0.1
             減衰 LCI の鉛直方向の平滑化の重み (ヤコビアンのノルムで無次元化。正)。
         picks_override : dict or None, default None
             ``{target_x: {"f": [...], "c": [...]}}``。最終ピックのうち最近傍の
@@ -978,8 +1015,80 @@ class RayleighInversion(PlotterWrapperMixin):
             ``"cmp_cc"`` (上流の CMP-CC が無いときの内部実行)、``"picking"`` (CMP ターゲット
             単位。終了時に ``qc_passed``・``n_targets``。ピック 0 件の ``RuntimeError`` より前)、
             ``"inversion"`` (開始時に ``method``・``mode``。total は wavelength=1、independent=
-            ピック数、lci / lci_damped=0 で総数不明。独立 1D は CMP ごと、終了時に ``(t, t)``)。
+            ピック数、lci_damped=``max_iter``。独立 1D は CMP ごと、終了時に ``(t, t)``。
+            lci_damped は外側反復の受理ごとに ``(it, max_iter, joint_rms=…)``、終了時に
+            ``(n_iter, max_iter, finished=True, converged=…, joint_rms=…)``)。
             callback の例外は握りつぶさない。
+        vp_rule : str, default "fixed"
+            反復ごとに Vp・密度を Vs に合わせて決め直す規則
+            (``src/inversion/rayleigh/vp_rho.py``)。未知値は ``ValueError``。
+            ``"fixed"`` (既定) は初期値のまま。``"ratio"`` は層ごとに初期の Vp/Vs
+            比を保つ (乾いた地盤向け)。``"empirical"`` は狐崎ほか (1990) と
+            Ludwig et al. (1970) の経験式を使う (地下水面が浅い地盤向け。
+            Vp > 1290 m/s となるため、地下水面より上の層には合わない)。
+            ``"empirical"`` では ``vp_vs_ratio``・``rho`` と ``init_model`` の
+            Vp・密度は使われない。残差の小ささだけで規則を選ばないこと
+            (残差が小さくても Vs が偏ることがある)。使った規則は結果の
+            ``metadata["vp_rule"]`` に入る。``method="wavelength"`` では無効。
+        init_vs_rule : str, default "linear"
+            自動で作る初期モデルの Vs の決め方。未知値は ``ValueError``。
+            ``"linear"`` (既定) は代表 CMP の曲線から深さ方向に直線で置き、全 CMP に
+            同じ値を配る。``"third_wavelength"`` は CMP ごとの曲線を 1/3 波長則
+            (``z = c / (3 f)``、``Vs = c / 0.92``) で写す。層厚はどちらも全 CMP 共通で、
+            Vs と探索範囲 (初期 Vs の 0.5〜2 倍) だけが CMP ごとに変わる。
+            外れたピックのある CMP では、その値が初期 Vs に入る。
+            ``vp_rule="fixed"`` と組み合わせると、残差は減っても Vs が過大に
+            なりうるので警告する。使った規則は ``metadata["init_vs_rule"]`` に入る。
+            ``init_model`` を指定したとき (``metadata`` は ``"explicit"``) と
+            ``method="wavelength"`` では無効。
+        trim_picks : bool or None, default None
+            最終ピックの両端から、位相速度が周波数とともに急に上がる部分
+            (``d ln c / d ln f > 0.7``。波長がほぼ一定の偽の線など) を除く
+            (``picking_ridge.trim_steep_ends``)。側方不均質の判定には影響しない。
+            除くと点が足りなくなる CMP は、ピックを除かずに残して警告する。減衰 LCI では、
+            その CMP を逆解析から外し、断面では NaN にする (``metadata["lci"]["excluded_cmp_x"]``)。
+            誤った曲線が共通の目的関数を占めて、ほかの CMP の当てはめまで止めるため。
+            ``picks_override`` で直した CMP は外さない。全 CMP が該当するときも外さない。
+            除いた点数は
+            ``qc.metadata`` の ``trim_n_low`` / ``trim_n_high`` に入る (下の最も遅い
+            区間を選ぶ段階で落ちた点は数えない)。
+            ``None`` (既定) は、減衰 LCI で解くとき (``method="haskell"``、
+            ``mode`` が ``"auto"`` か ``"lci_damped"``、target が複数) だけ除く。
+            CMP ごとに独立に解くときは、鉛直の平滑化が無く、除くと Vs の誤差が
+            増えることがあるため。
+            ``picking_mode`` が ``"auto"`` / ``"manual"`` のときと
+            ``picks_override`` の曲線には掛けない。
+
+            除くとき、``ridge_scan="f"`` なら、最終ピックは分散像の最大点の列のうち最も遅い
+            区間から取る (``picking_ridge.slowest_segment``)。見つからない CMP と、より低い
+            周波数により遅い稜線がある CMP では、稜線をそのまま使う。振幅が最大の周波数から
+            たどる稜線は、軟らかい地盤や舗装の上で、途中で止まったり高次モードに乗ったりする
+            ため。稜線と区間が食い違った CMP は警告し、``qc.metadata["slowest_segment"]`` を
+            True にする。
+        pavement_thickness, pavement_vs : float or None, default None
+            舗装の厚さ [m] と Vs [m/s]。両方を指定すると、その層を地表に固定し、
+            下の層だけを推定する (``forward/fixed_top.py``。ポアソン比 0.40、
+            密度 2100 kg/m^3)。None (既定) なら舗装の無い地盤として解く。
+            目安は、交通量の多い道で 0.25 m・1300 m/s、生活道路で 0.10 m・800 m/s
+            (Gribler et al. 2020)。
+
+            ``method="haskell"`` かつ ``forward="thomson_haskell"`` のときだけ使える。
+            ``n_layers`` と ``init_model`` は舗装の下の層を指し、``target_depth`` は地表からの
+            深さのまま。結果のモデルは舗装を先頭に含む (``n_layers + 1`` 層)。断面の舗装の行は、
+            推定値ではないので NaN にする。使った値は ``metadata["pavement"]`` に入る。
+        layer_boundaries : sequence of float or None, default None
+            ボーリングや貫入試験で分かっている層の境目の深さ [m] (地表から、浅い順)。
+            指定すると、層をその深さだけで区切り、鉛直の平滑化を ``alpha_v`` の
+            ``BOUNDARY_SMOOTHING_FACTOR`` 倍に弱める (横方向の拘束の強さは変えない)。
+            None (既定) なら、``n_layers`` 層のなめらかなモデルで解く。
+
+            最長波長の中央値の ``BOUNDARY_MAX_DEPTH_RATIO`` 倍より深い境目は、ピックから
+            下の層の Vs を決められないので、使わずに警告する。1 つも残らなければ None と同じ。
+            使った深さは ``metadata["layer_boundaries"]`` に入る。
+
+            ``method="haskell"`` のときだけ使える。``init_model`` とは同時に指定できず、
+            ``n_layers`` は使わない。深さは測線全体で 1 組で、境目が大きく変わる測線には
+            向かない。減衰 LCI で確かめた設定で、独立 1D には鉛直の平滑化が無い。
 
         Returns
         -------
@@ -990,14 +1099,13 @@ class RayleighInversion(PlotterWrapperMixin):
         target が複数 + mode が "independent" に解決 → Pseudo2DVsSection
         target が複数 + mode が "lci_damped" に解決  → Pseudo2DVsSection
             (``metadata["lci"]`` に LCI の要約。既定の呼び出しの型は従来と同じ)
-        target が複数 + mode="lci"                  → LCIProfileResult
         return_intermediate=True                    → 中間物を含む dict
             (method="wavelength" では init_models は空リスト)
             (cmp_x / picks / qc / init_models に加え、各 CMP の分散エネルギー像
              res_maps / f_meshes / c_meshes を並列リストで含む。
              さらに picking_diagnosis / wavelength_section / rms_summary /
-             mode_resolved / picking_mode_resolved。lci_result は mode="lci" と
-             減衰 LCI のときに LCIProfileResult)
+             mode_resolved / picking_mode_resolved。lci_result は減衰 LCI の
+             ときに LCIProfileResult)
         """
         is_single = isinstance(target, (int, float)) and not isinstance(target, bool)
 
@@ -1015,6 +1123,9 @@ class RayleighInversion(PlotterWrapperMixin):
                 "ridge_scan='k' needs picking_mode 'recommended', 'ridge' or "
                 f"'ridge_cmp'; got picking_mode={picking_mode!r}"
             )
+        if mode == "lci":
+            warnings.warn(_LCI_ALIAS_MESSAGE, FutureWarning, stacklevel=2)
+            mode = "lci_damped"
         if mode not in _INVERSION_MODES:
             raise ValueError(
                 f"mode must be one of {list(_INVERSION_MODES)}; got {mode!r}"
@@ -1037,11 +1148,98 @@ class RayleighInversion(PlotterWrapperMixin):
             raise ValueError(
                 f"basement_vs must be None or positive; got {basement_vs!r}"
             )
+        if vp_rule not in VP_RULES:
+            raise ValueError(
+                f"vp_rule must be one of {list(VP_RULES)}; got {vp_rule!r}"
+            )
+        if vp_rule != "fixed" and method == "wavelength":
+            warnings.warn(
+                "vp_rule is ignored when method='wavelength' (no inversion is run)",
+                stacklevel=2,
+            )
+        elif vp_rule == "empirical" and (
+            init_model is not None
+            or float(vp_vs_ratio) != float(np.sqrt(3.0))
+            or float(rho) != 2000.0
+        ):
+            warnings.warn(
+                "vp_rule='empirical' derives Vp and density from Vs; vp_vs_ratio, "
+                "rho and the Vp / density of init_model are not used. Vp is always "
+                "above 1290 m/s, which does not suit layers above the water table",
+                stacklevel=2,
+            )
+        if init_vs_rule not in INIT_VS_RULES:
+            raise ValueError(
+                f"init_vs_rule must be one of {list(INIT_VS_RULES)}; "
+                f"got {init_vs_rule!r}"
+            )
+        if init_vs_rule != "linear":
+            if method == "wavelength":
+                warnings.warn(
+                    "init_vs_rule is ignored when method='wavelength' "
+                    "(no inversion is run)",
+                    stacklevel=2,
+                )
+            elif init_model is not None:
+                warnings.warn(
+                    "init_vs_rule is ignored because init_model is given",
+                    stacklevel=2,
+                )
+            elif vp_rule == "fixed":
+                warnings.warn(
+                    "init_vs_rule='third_wavelength' with vp_rule='fixed' can "
+                    "overestimate Vs even though the residual gets smaller, "
+                    "especially below a shallow water table; consider "
+                    "vp_rule='ratio' or 'empirical'",
+                    stacklevel=2,
+                )
         if mode == "lci_damped" and is_single:
             raise ValueError(
                 "mode='lci_damped' needs multiple targets (laterally constrained "
-                "inversion couples neighbouring CMPs); got a single target"
+                "inversion couples neighbouring CMPs); got a single target. "
+                "Use mode='independent' for one target"
             )
+
+        if (pavement_thickness is None) != (pavement_vs is None):
+            raise ValueError(
+                "pavement_thickness and pavement_vs must be given together"
+            )
+        fixed_top = None
+        if pavement_thickness is not None:
+            if method != "haskell" or forward != "thomson_haskell":
+                raise ValueError(
+                    "pavement_thickness / pavement_vs need method='haskell' and "
+                    f"forward='thomson_haskell'; got method={method!r}, "
+                    f"forward={forward!r}"
+                )
+            fixed_top = FixedTopLayerSolver(pavement_thickness, pavement_vs)
+            if target_depth is not None:
+                if float(target_depth) <= fixed_top.thickness:
+                    raise ValueError(
+                        f"target_depth ({target_depth!r}) must be deeper than the "
+                        f"pavement ({pavement_thickness!r} m)"
+                    )
+                # モデルの深さ 0 は舗装の下面。地表から測った最深部を保つ
+                target_depth = float(target_depth) - fixed_top.thickness
+
+        if layer_boundaries is not None:
+            layer_boundaries = [float(v) for v in layer_boundaries]
+            if method != "haskell":
+                raise ValueError("layer_boundaries needs method='haskell'")
+            if init_model is not None:
+                raise ValueError(
+                    "layer_boundaries and init_model cannot be given together"
+                )
+            top = 0.0 if fixed_top is None else fixed_top.thickness
+            if not (
+                layer_boundaries
+                and np.all(np.isfinite(layer_boundaries))
+                and np.all(np.diff([top, *layer_boundaries]) > 0.0)
+            ):
+                raise ValueError(
+                    "layer_boundaries must be finite depths in increasing order, "
+                    f"deeper than {top:g} m; got {layer_boundaries!r}"
+                )
 
         # cut_nyquist=None は picking_mode に応じて解決する (D-3)。
         # auto は従来どおり True (既存挙動を bit-for-bit 維持)、
@@ -1098,6 +1296,11 @@ class RayleighInversion(PlotterWrapperMixin):
                 cmp_targets,
                 basement_vs=basement_vs,
                 ridge_scan=ridge_scan,
+                trim_picks=(
+                    bool(trim_picks)
+                    if trim_picks is not None
+                    else method == "haskell" and mode != "independent" and not is_single
+                ),
                 progress=progress,
                 **collect_kwargs,
             )
@@ -1138,7 +1341,7 @@ class RayleighInversion(PlotterWrapperMixin):
         elif mode_resolved == "independent":
             _inv_total = len(picks_list)
         else:
-            _inv_total = 0
+            _inv_total = int(max_iter)
         notify(
             progress,
             "inversion",
@@ -1168,14 +1371,66 @@ class RayleighInversion(PlotterWrapperMixin):
             wavelength_section: Optional[Pseudo2DVsSection] = inv_result
             notify(progress, "inversion", 1, 1)
         else:
+            # 誤ったピックを除けなかった CMP は、共通の目的関数から外す (手で直した CMP は使う)
+            skip: List[int] = []
+            if mode_resolved == "lci_damped":
+                skip = [
+                    k
+                    for k, (x, q) in enumerate(zip(cmp_x_list, qc_results))
+                    if q.metadata.get("trim_fallback") and x not in overridden_cmp_x
+                ]
+                if len(skip) == len(picks_list):
+                    skip = []
+            solved = [k for k in range(len(picks_list)) if k not in set(skip)]
+            solved_picks = [picks_list[k] for k in solved]
+            if skip:
+                warnings.warn(
+                    f"{len(skip)} CMP(s) with untrimmed picks are left out of the "
+                    "inversion and blank in the section: "
+                    f"x = {', '.join(f'{cmp_x_list[k]:g}' for k in skip)} m. "
+                    "Edit these picks by hand to include them",
+                    stacklevel=2,
+                )
+
+            cell_bottom: Optional[float] = None
+            if layer_boundaries is not None:
+                layer_boundaries = self._usable_boundaries(
+                    layer_boundaries, solved_picks
+                )
+            if layer_boundaries:
+                bottom = (
+                    top + target_depth
+                    if target_depth is not None
+                    else _median_max_wavelength(solved_picks) / 2.5
+                )
+                cell_bottom = max(float(bottom), 1.2 * layer_boundaries[-1])
+                # λh/λv を同じ割合で上げ、横方向の拘束の強さを保つ
+                alpha_v = float(alpha_v) * BOUNDARY_SMOOTHING_FACTOR
+                if lambda_h_ratio_resolved is not None:
+                    lambda_h_ratio_resolved /= BOUNDARY_SMOOTHING_FACTOR
+
             init_models = self._build_init_models(
-                picks_list,
+                solved_picks,
                 init_model=init_model,
                 n_layers=n_layers,
                 vp_vs_ratio=vp_vs_ratio,
                 rho=rho,
                 target_depth=target_depth,
+                vp_rule=vp_rule,
+                init_vs_rule=init_vs_rule,
+                boundaries=(
+                    [v - top for v in layer_boundaries] if layer_boundaries else None
+                ),
             )
+            if skip:
+                # 外した CMP にも、並びをそろえるために隣の初期モデルを置く
+                near = [
+                    int(np.argmin(np.abs(np.asarray(solved) - k)))
+                    for k in range(len(picks_list))
+                ]
+                init_models = [
+                    init_models[j].copy_with_vs(init_models[j].vs.copy()) for j in near
+                ]
 
             if mode_resolved == "lci_damped":
                 if engine != "damped_lsq":
@@ -1188,41 +1443,74 @@ class RayleighInversion(PlotterWrapperMixin):
                     cmp_x_list=cmp_x_list,
                     picks_list=picks_list,
                     init_models=init_models,
-                    forward=forward,
+                    forward=forward if fixed_top is None else fixed_top,
                     misfit=misfit,
                     lambda_h_ratio=lambda_h_ratio_resolved,
                     alpha_v=alpha_v,
+                    lambda_v=lambda_v,
+                    lambda_h=lambda_h,
                     max_iter=max_iter,
                     rms_tol=rms_tol,
                     sensitivitycutoff=sensitivitycutoff,
                     confidence_normalization=confidence_normalization,
                     depth_fraction=depth_fraction,
                     depth_range=depth_range,
+                    exclude=skip,
+                    cell_bottom=cell_bottom,
+                    progress=progress,
                 )
+                # 重みの明示指定があれば、実際に使った比に直っている
+                lambda_h_ratio_resolved = inv_result.metadata["lci"]["lambda_h_ratio"]
             else:
                 inv_result = self._run_inversion(
                     cmp_x_list=cmp_x_list,
                     picks_list=picks_list,
                     init_models=init_models,
                     is_single=is_single,
-                    mode=mode_resolved,
-                    forward=forward,
+                    forward=forward if fixed_top is None else fixed_top,
                     misfit=misfit,
                     engine=engine,
                     max_iter=max_iter,
                     rms_tol=rms_tol,
                     lambda0=lambda0,
-                    lambda_v=lambda_v,
-                    lambda_h=lambda_h,
                     sensitivitycutoff=sensitivitycutoff,
                     confidence_normalization=confidence_normalization,
                     depth_fraction=depth_fraction,
                     depth_range=depth_range,
+                    cell_bottom=cell_bottom,
                     progress=progress,
                 )
 
-            _inv_done = max(_inv_total, 1)
-            notify(progress, "inversion", _inv_done, _inv_done)
+            if mode_resolved == "lci_damped":
+                _lci = lci_damped_result
+                notify(
+                    progress,
+                    "inversion",
+                    int(_lci.n_iter),
+                    int(max_iter),
+                    finished=True,
+                    converged=bool(_lci.converged),
+                    joint_rms=float(_lci.joint_rms_history[-1]),
+                )
+            else:
+                _inv_done = max(_inv_total, 1)
+                notify(progress, "inversion", _inv_done, _inv_done)
+
+            # 規則が付いた init_model を渡された場合もあるので、実際のモデルから読む
+            _rule = init_models[0].vp_rule
+            inv_result.metadata["vp_rule"] = "fixed" if _rule is None else _rule.name
+            inv_result.metadata["init_vs_rule"] = (
+                init_vs_rule if init_model is None else "explicit"
+            )
+            inv_result.metadata["layer_boundaries"] = layer_boundaries or None
+            if fixed_top is not None:
+                inv_result.metadata["pavement"] = {
+                    "thickness": fixed_top.thickness,
+                    "vs": fixed_top.vs,
+                    "vp": fixed_top.vp,
+                    "rho": fixed_top.rho,
+                }
+                init_models = [fixed_top.full_model(m) for m in init_models]
 
             # I-A (波長-深度変換断面) は常に作る (D-12)。method="wavelength" と同じ引数。
             try:
@@ -1274,11 +1562,7 @@ class RayleighInversion(PlotterWrapperMixin):
             out: Dict[str, Any] = {
                 "result": inv_result,
                 "section": inv_result if isinstance(inv_result, Pseudo2DVsSection) else None,
-                "lci_result": (
-                    inv_result
-                    if isinstance(inv_result, LCIProfileResult)
-                    else lci_damped_result
-                ),
+                "lci_result": lci_damped_result,
                 "single_result": (
                     inv_result if isinstance(inv_result, RayleighInversionResult) else None
                 ),
@@ -1752,6 +2036,7 @@ class RayleighInversion(PlotterWrapperMixin):
         cmp_mode: Literal["cmp_cc", "cmp"] = "cmp_cc",
         basement_vs: Optional[float] = None,
         ridge_scan: Literal["f", "k"] = "f",
+        trim_picks: bool = False,
         progress: Optional[ProgressCallback] = None,
     ) -> Tuple[
         List[float],
@@ -1795,6 +2080,7 @@ class RayleighInversion(PlotterWrapperMixin):
         2 段目 (CMP ごと):
           分枝の f / c を ``_collect_picks_with_qc`` と同じ順序・同じ条件で後処理する
           (帯マスク → 最長区間 → 再構築 → metadata → n_freq_resample → 最終ガード)。
+          ``trim_picks`` なら最長区間のあとに ``trim_steep_ends`` を掛ける。
           分枝は ``pick_ridge`` (P-E を掛けたあと)。
           ``c_std`` は QC ピックから内挿する (D-6)。``qc.picked`` は P-C / P-E の
           ピックで置き換え、``qc.c_raw`` などは QC のまま残す。metadata には既存の
@@ -1828,6 +2114,7 @@ class RayleighInversion(PlotterWrapperMixin):
 
         # ---------------- 1 段目: 分散像・QC・P-C を全 CMP 分そろえる ----------------
         stage1: List[Dict[str, Any]] = []
+        switched_x: List[float] = []
         for _pk_idx, tgt in enumerate(cmp_targets):
             notify(progress, "picking", _pk_idx, len(cmp_targets))
             _disp = self.dispersion_curve(
@@ -1943,6 +2230,25 @@ class RayleighInversion(PlotterWrapperMixin):
                 )
                 if pick_ridge is None:
                     pick_ridge = ridge
+            elif trim_picks and amp_arr is not None:
+                # 最終ピックは最も遅い区間から取る。見つからない CMP だけ ridge を使う。
+                # 判定 (走査・型・基盤 Vs) に使う ridge は替えない。
+                segment = slowest_segment(
+                    res_fc, f_grid, c_grid, amp_arr, dx=dx_arg, n_receivers=nr_arg,
+                    energy_ratio=qc_min_energy_ratio,
+                )
+                if segment is not None and not (
+                    ridge.n > 0
+                    and slower_below(
+                        ridge, segment,
+                        f_start=self._trim_start_frequency(
+                            f_grid[i0:i1], amp_arr[i0:i1], ridge.f
+                        ),
+                    )
+                ):
+                    pick_ridge = segment
+                    if not follows_segment(ridge, segment):
+                        switched_x.append(float(tgt))
             stage1.append(
                 dict(
                     tgt=float(tgt), res=res, res_fc=res_fc, f_mesh=f_mesh,
@@ -2034,6 +2340,7 @@ class RayleighInversion(PlotterWrapperMixin):
                 picking_used = "ridge"
 
         # ---------------- 2 段目: 後処理 (_collect_picks_with_qc と同じ順序・条件) ----------------
+        trim_fallback_x: List[float] = []
         for s, ridge, hit in zip(stage1, ridges, hits):
             tgt = s["tgt"]
             if ridge is None:
@@ -2075,6 +2382,27 @@ class RayleighInversion(PlotterWrapperMixin):
                 )
                 continue
 
+            i0, i1 = s["band"]
+            if trim_picks:
+                idx = np.flatnonzero(valid)
+                keep, fell_back = trim_steep_ends(
+                    f_dense[idx],
+                    c_dense[idx],
+                    f_start=self._trim_start_frequency(
+                        f_grid[i0:i1],
+                        s["amp"][i0:i1] if s["amp"] is not None else None,
+                        f_dense[idx],
+                    ),
+                )
+                kept = np.flatnonzero(keep)
+                valid[idx[~keep]] = False
+                qc.metadata["trim_n_low"] = int(kept[0])
+                qc.metadata["trim_n_high"] = int(idx.size - 1 - kept[-1])
+                qc.metadata["trim_fallback"] = bool(fell_back)
+                qc.metadata["slowest_segment"] = float(tgt) in switched_x
+                if fell_back:
+                    trim_fallback_x.append(float(tgt))
+
             qc.picked = PickedDispersionCurve(
                 f=f_dense[valid],
                 c=c_dense[valid],
@@ -2090,7 +2418,6 @@ class RayleighInversion(PlotterWrapperMixin):
             qc.metadata["gather"] = gather_type
             qc.metadata["qc_dx"] = dx_arg
             qc.metadata["qc_n_receivers"] = nr_arg
-            i0, i1 = s["band"]
             qc.metadata["picking_method"] = picking_used
             qc.metadata["energetic_band"] = [float(f_grid[i0]), float(f_grid[i1 - 1])]
             qc.metadata["high_c_hits"] = {
@@ -2153,6 +2480,25 @@ class RayleighInversion(PlotterWrapperMixin):
             f_meshes.append(s["f_mesh"])
             c_meshes.append(s["c_mesh"])
 
+        if switched_x:
+            warnings.warn(
+                "the ridge traced from the strongest frequency does not follow the "
+                "slowest segment, which is taken as the fundamental mode and picked "
+                f"instead at {len(switched_x)} CMP(s): "
+                f"x = {', '.join(f'{x:g}' for x in switched_x)} m. This happens on soft "
+                "ground and on a stiff surface layer such as pavement; if the surface "
+                "is paved, set pavement_thickness and pavement_vs",
+                stacklevel=3,
+            )
+        if trim_fallback_x:
+            warnings.warn(
+                "dispersion picks rise too steeply with frequency (nearly constant "
+                "wavelength) but trimming would leave too few points; picks are "
+                f"left untrimmed at {len(trim_fallback_x)} CMP(s): "
+                f"x = {', '.join(f'{x:g}' for x in trim_fallback_x)} m. Check these picks",
+                stacklevel=3,
+            )
+
         # plan.md §9.3 のキー順。lambda_h_ratio / mode_resolved / overridden_cmp_x /
         # message_ja は rayleigh_inversion が逆解析の方式を決めてから埋める。
         diagnosis: Dict[str, Any] = {
@@ -2179,6 +2525,16 @@ class RayleighInversion(PlotterWrapperMixin):
         return (
             cmp_x_list, picks_list, qc_results, res_maps, f_meshes, c_meshes, diagnosis
         )
+
+    @staticmethod
+    def _trim_start_frequency(
+        f_band: np.ndarray, amp_band: Optional[np.ndarray], f_pick: np.ndarray
+    ) -> float:
+        """``trim_steep_ends`` の起点。ピックの範囲で震源の振幅が最大の周波数 (無ければ中央)。"""
+        inside = (f_band >= f_pick[0]) & (f_band <= f_pick[-1])
+        if amp_band is None or not inside.any():
+            return float(f_pick[f_pick.size // 2])
+        return float(f_band[inside][int(np.argmax(amp_band[inside]))])
 
     def _fixed_k_pick_ridge(
         self,
@@ -2304,7 +2660,7 @@ class RayleighInversion(PlotterWrapperMixin):
           それ以外は ``"independent"``。λh/λv は ``lambda_h_ratio`` が与えられれば
           それ、無ければ型の対応 (none 0.1、localized 1、full_line 10、unknown 1)。
         - ``"lci_damped"``: λh/λv は ``lambda_h_ratio``、None なら 1.0。
-        - ``"independent"`` / ``"lci"``: そのまま (λh/λv は None)。
+        - ``"independent"``: そのまま (λh/λv は None)。
         ``method="wavelength"`` では逆解析を行わないので λh/λv は None
         (``"auto"`` は ``"independent"`` に解決する)。
         """
@@ -2339,17 +2695,23 @@ class RayleighInversion(PlotterWrapperMixin):
         misfit: Union[str, DispersionMisfit],
         lambda_h_ratio: float,
         alpha_v: float,
+        lambda_v: Optional[float] = None,
+        lambda_h: Optional[float] = None,
         max_iter: int,
         rms_tol: float,
         sensitivitycutoff: Optional[float],
         depth_fraction: float,
         depth_range: Optional[np.ndarray] = None,
         confidence_normalization: str = "per_cmp",
+        exclude: Sequence[int] = (),
+        cell_bottom: Optional[float] = None,
+        progress: Optional[ProgressCallback] = None,
     ) -> Tuple[Pseudo2DVsSection, LCIProfileResult]:
         """減衰 LCI を解き、CMP ごとの結果を Pseudo2DVsSection にする (D-11)。
 
         断面化の引数は independent (``_run_inversion``) と同じ。LCI の要約は
         ``section.metadata["lci"]`` に入れ、``LCIProfileResult`` も返す。
+        ``exclude`` の CMP は解かず、断面では NaN にする。
         """
         cmpx = np.asarray(cmp_x_list, dtype=float)
         lci = self.rayleigh_vs_inversion_lci(
@@ -2361,9 +2723,17 @@ class RayleighInversion(PlotterWrapperMixin):
             engine="lci_damped",
             alpha_v=alpha_v,
             lambda_h_ratio=lambda_h_ratio,
+            lambda_v=lambda_v,
+            lambda_h=lambda_h,
             max_iter=max_iter,
             rms_tol=rms_tol,
+            exclude=exclude,
+            progress=progress,
         )
+        if isinstance(forward, FixedTopLayerSolver):
+            lci.per_cmp_results = [
+                forward.to_full_result(r) for r in lci.per_cmp_results
+            ]
         section = Pseudo2DSectionBuilder.build(
             cmpx=cmpx,
             results=lci.per_cmp_results,
@@ -2372,17 +2742,30 @@ class RayleighInversion(PlotterWrapperMixin):
             depth_fraction=depth_fraction,
             depth_range=depth_range,
             confidence_normalization=confidence_normalization,
+            cell_bottom=cell_bottom,
         )
+        ratio_used: Optional[float] = float(lambda_h_ratio)
+        if lambda_v is not None or lambda_h is not None:
+            # 明示した重みでは無次元の設定値が実際と合わないので、実値から求める
+            ratio_used = lci.lambda_h / lci.lambda_v if lci.lambda_v > 0 else None
         section.metadata["lci"] = {
             "engine": "lci_damped",
-            "lambda_h_ratio": float(lambda_h_ratio),
-            "alpha_v": float(alpha_v),
+            "lambda_h_ratio": ratio_used,
+            "alpha_v": float(alpha_v) if lambda_v is None else None,
             "lambda_v": lci.lambda_v,
             "lambda_h": lci.lambda_h,
             "n_iter": lci.n_iter,
             "converged": lci.converged,
             "joint_rms_history": list(lci.joint_rms_history),
+            "replaced_init_cmp_x": list(lci.metadata.get("replaced_init_cmp_x", [])),
+            "excluded_cmp_x": list(lci.metadata.get("excluded_cmp_x", [])),
         }
+        for k, r in enumerate(lci.per_cmp_results):
+            if r.metadata.get("excluded"):
+                # 解いていない CMP の初期モデルを、結果のように見せない
+                section.vsgrid[:, k] = np.nan
+        if isinstance(forward, FixedTopLayerSolver):
+            section.vsgrid[section.depthz < forward.thickness] = np.nan  # 入力した値を、推定結果のように見せない
         return section, lci
 
     @staticmethod
@@ -2440,6 +2823,23 @@ class RayleighInversion(PlotterWrapperMixin):
             return None
         return interpolated
 
+    @staticmethod
+    def _usable_boundaries(
+        boundaries: List[float], picks_list: List[PickedDispersionCurve]
+    ) -> List[float]:
+        """ピックの波長が届く境目だけを返す。使わない境目は警告する。"""
+        limit = BOUNDARY_MAX_DEPTH_RATIO * _median_max_wavelength(picks_list)
+        used = [v for v in boundaries if v <= limit]
+        if len(used) < len(boundaries):
+            unused = ", ".join(f"{v:g}" for v in boundaries[len(used) :])
+            warnings.warn(
+                f"layer boundaries at {unused} m are too deep for the picked "
+                f"wavelengths (limit {limit:.1f} m) and are not used"
+                + ("" if used else "; solving without layer_boundaries"),
+                stacklevel=3,
+            )
+        return used
+
     def _build_init_models(
         self,
         picks_list: List[PickedDispersionCurve],
@@ -2449,12 +2849,20 @@ class RayleighInversion(PlotterWrapperMixin):
         vp_vs_ratio: float,
         rho: float,
         target_depth: Optional[float] = None,
+        vp_rule: str = "fixed",
+        init_vs_rule: str = "linear",
+        boundaries: Optional[Sequence[float]] = None,
     ) -> List[LayeredEarthModel]:
         """全 CMP 分の独立した初期モデル配列を構築する。
 
         - init_model 指定あり: そのモデルを各 CMP に独立コピー
         - init_model 未指定 : picks からテンプレートを生成し、vp_vs_ratio / rho を
                                 適用したうえで各 CMP に独立コピー
+        - vp_rule            : "fixed" 以外なら、配る前のモデルに規則を付ける
+        - init_vs_rule       : "third_wavelength" なら、層厚はテンプレートのまま
+                                Vs と vs_bounds だけを各 CMP の曲線から作り直し、
+                                隣の CMP と比べて孤立した外れ値を中央値で除く
+        - boundaries         : 渡すと、最後に層をこの深さ (モデルの上面から) で区切り直す
         各コピーは Vs / Vp / rho / h / vs_bounds が独立配列となり、engine の
         in-place 更新による相互汚染を防ぐ。
 
@@ -2482,6 +2890,7 @@ class RayleighInversion(PlotterWrapperMixin):
         """
         K = len(picks_list)
         if init_model is not None:
+            init_model = attach_vp_rule(init_model, vp_rule)
             return [
                 init_model.copy_with_vs(init_model.vs.copy()) for _ in range(K)
             ]
@@ -2504,6 +2913,16 @@ class RayleighInversion(PlotterWrapperMixin):
             rho=rho,
             target_depth=target_depth,
         )
+        if init_vs_rule == "third_wavelength":
+            models = suppress_lateral_outliers(
+                [apply_third_wavelength_vs(template, pc) for pc in picks_list]
+            )
+            if boundaries:
+                models = [split_at_boundaries(m, boundaries) for m in models]
+            return [attach_vp_rule(m, vp_rule) for m in models]
+        if boundaries:
+            template = split_at_boundaries(template, boundaries)
+        template = attach_vp_rule(template, vp_rule)
         return [template.copy_with_vs(template.vs.copy()) for _ in range(K)]
 
     def _run_inversion(
@@ -2513,24 +2932,22 @@ class RayleighInversion(PlotterWrapperMixin):
         picks_list: List[PickedDispersionCurve],
         init_models: List[LayeredEarthModel],
         is_single: bool,
-        mode: Literal["independent", "lci"],
         forward: Union[str, RayleighForwardSolver],
         misfit: Union[str, DispersionMisfit],
         engine: Union[str, InversionEngine, type],
         max_iter: int,
         rms_tol: float,
         lambda0: float,
-        lambda_v: float,
-        lambda_h: float,
         sensitivitycutoff: Optional[float],
         depth_fraction: float,
         depth_range: Optional[np.ndarray] = None,
         confidence_normalization: str = "per_cmp",
+        cell_bottom: Optional[float] = None,
         progress: Optional[ProgressCallback] = None,
-    ) -> Union[Pseudo2DVsSection, RayleighInversionResult, LCIProfileResult]:
-        """mode 分岐で 1D / profile / LCI のいずれかを実行する。
+    ) -> Union[Pseudo2DVsSection, RayleighInversionResult]:
+        """独立 1D 逆解析を実行する (単一 CMP は結果 1 つ、複数 CMP は断面)。
 
-        ``progress`` は独立 1D の CMP ごとに ``("inversion", i+1, K)`` を通知する。
+        ``progress`` は CMP ごとに ``("inversion", i+1, K)`` を通知する。
 
         depth_fraction / depth_range を Pseudo2DSectionBuilder.build に直接渡すため、
         independent モードでは rayleigh_vs_inversion_1d を per-CMP ループした後に
@@ -2547,31 +2964,10 @@ class RayleighInversion(PlotterWrapperMixin):
         else:
             engine_opts = dict(_all_opts)
 
-        if mode == "lci":
-            if engine != "damped_lsq":
-                warnings.warn(
-                    "engine argument is ignored in mode='lci' (LCIEngine is fixed)",
-                    stacklevel=3,
-                )
-            return self.rayleigh_vs_inversion_lci(
-                cmp_x=np.asarray(cmp_x_list, dtype=float),
-                picks=picks_list,
-                init_models=init_models,
-                lambda_v=lambda_v,
-                lambda_h=lambda_h,
-                forward=forward,
-                misfit=misfit,
-                max_iter=max_iter,
-                rms_tol=rms_tol,
-            )
-
-        if mode != "independent":
-            raise ValueError(
-                f"mode must be 'independent' or 'lci'; got {mode!r}"
-            )
+        fixed_top = forward if isinstance(forward, FixedTopLayerSolver) else None
 
         if is_single:
-            return self.rayleigh_vs_inversion_1d(
+            single = self.rayleigh_vs_inversion_1d(
                 target=cmp_x_list[0],
                 picked=picks_list[0],
                 init_model=init_models[0],
@@ -2580,6 +2976,7 @@ class RayleighInversion(PlotterWrapperMixin):
                 engine=engine,
                 **engine_opts,
             )
+            return single if fixed_top is None else fixed_top.to_full_result(single)
 
         results: List[RayleighInversionResult] = []
         for _i, (x, pick, init_m) in enumerate(zip(cmp_x_list, picks_list, init_models)):
@@ -2592,10 +2989,10 @@ class RayleighInversion(PlotterWrapperMixin):
                 engine=engine,
                 **engine_opts,
             )
-            results.append(r)
+            results.append(r if fixed_top is None else fixed_top.to_full_result(r))
             notify(progress, "inversion", _i + 1, len(cmp_x_list))
 
-        return Pseudo2DSectionBuilder.build(
+        section = Pseudo2DSectionBuilder.build(
             cmpx=np.asarray(cmp_x_list, dtype=float),
             results=results,
             sensitivitycutoff=sensitivitycutoff,
@@ -2603,7 +3000,11 @@ class RayleighInversion(PlotterWrapperMixin):
             depth_fraction=depth_fraction,
             depth_range=depth_range,
             confidence_normalization=confidence_normalization,
+            cell_bottom=cell_bottom,
         )
+        if fixed_top is not None:
+            section.vsgrid[section.depthz < fixed_top.thickness] = np.nan  # 入力した値を、推定結果のように見せない
+        return section
 
     def _run_with_plot(
         self,

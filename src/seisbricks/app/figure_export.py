@@ -37,6 +37,8 @@ from matplotlib.collections import LineCollection, PolyCollection
 from matplotlib.figure import Figure
 from matplotlib.ticker import MultipleLocator, NullLocator
 
+from src.seisbricks.app.section_frame import regular_grid
+
 # --------------------------------------------------------------------------
 # D-1 定数
 # --------------------------------------------------------------------------
@@ -376,6 +378,7 @@ class ImageSpec:
     vmin: float
     vmax: float
     colorbar_label: str = ""
+    y_edges: np.ndarray | None = None  # 行の境目 (len(y)+1)。None = 中心の中点
 
 
 @dataclass(frozen=True)
@@ -433,10 +436,12 @@ def _ms(px: float) -> float:
 
 def _draw_image(fig: Figure, ax, image: ImageSpec) -> None:
     cmap = matplotlib.colormaps[image.cmap].with_extremes(bad=(0, 0, 0, 0))
-    x0, x1 = cell_edges(image.x)
-    y0, y1 = cell_edges(image.y)
+    # imshow も全部の行・列を同じ大きさで描く (画面と同じ割り当て直しを通す)
+    x, y, values = regular_grid(image.x, image.y, image.values, y_edges=image.y_edges)
+    x0, x1 = cell_edges(x)
+    y0, y1 = cell_edges(y)
     im = ax.imshow(
-        np.ma.masked_invalid(np.asarray(image.values, dtype=float)),
+        np.ma.masked_invalid(np.asarray(values, dtype=float)),
         origin="lower",  # 上下の向きは軸の反転だけで決める
         extent=(x0, x1, y0, y1),
         cmap=cmap,

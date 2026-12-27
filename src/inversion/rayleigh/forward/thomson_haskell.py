@@ -56,7 +56,9 @@ class ThomsonHaskellSolver(RayleighForwardSolver):
         既定の 1000 km で十分に半無限。
     dc_km_s : float or None
         disba の root-search ステップ [km/s] (``PhaseDispersion(dc=...)``)。
-        None の場合、disba 既定値 (0.005 km/s) に従う。
+        既定 0.001 km/s (1 m/s)。None の場合、disba 既定値 (0.005 km/s) に従うが、
+        浅部の地盤 (Vs 数十〜数百 m/s) では粗すぎて、根が見つからない、または
+        基本モードを飛び越えて高次の根を返すことがある。
     algorithm : str
         disba ``PhaseDispersion(algorithm=...)`` (既定 ``"dunkin"``)。
         Thomson-Haskell + reduced delta-matrix 系の root-finder バリアント。
@@ -74,7 +76,7 @@ class ThomsonHaskellSolver(RayleighForwardSolver):
         self,
         *,
         halfspace_thickness_km: float = 1000.0,
-        dc_km_s: Optional[float] = None,
+        dc_km_s: Optional[float] = 0.001,
         algorithm: str = "dunkin",
         jacobian_column_fallback: bool = True,
         jacobian_eps_rel: float = 1e-3,

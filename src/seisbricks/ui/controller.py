@@ -77,6 +77,11 @@ from src.seisbricks.ui.recompute import (
 
 logger = logging.getLogger(__name__)
 
+SAVE_OVER_SOURCE_MESSAGE = (
+    "元のデータと同じファイルには保存できません。別の名前にしてください。"
+)
+"""``データの保存`` の保存先が、開いている元データそのものだったときの文。"""
+
 WindowFactory = Callable[[QWidget | None, str], WaveformWindow]
 
 
@@ -1022,9 +1027,14 @@ class StudioController(QObject):
             self.errorRaised.emit("このデータは npz で保存できません。")
             return False
         directory, filename = os.path.split(str(path))
-        stem = os.path.splitext(filename)[0]
+        # 外すのは ``.npz`` だけ。``776.filtered`` の後ろを削ると ``776.npz`` =
+        # 元データへ書いてしまう。
+        stem = filename[: -len(".npz")] if filename.lower().endswith(".npz") else filename
         if not stem:
             self.errorRaised.emit("保存先のファイル名がありません。")
+            return False
+        if self._is_open_source(os.path.join(directory or ".", f"{stem}.npz")):
+            self.errorRaised.emit(SAVE_OVER_SOURCE_MESSAGE)
             return False
         try:
             data.save(directory or ".", stem)
@@ -1033,6 +1043,17 @@ class StudioController(QObject):
             return False
         return True
 
+    def _is_open_source(self, path: str) -> bool:
+        """``path`` が、いま開いているどれかの列の元データと同じファイルか。"""
+        if not os.path.exists(path):
+            return False
+        for lane_id in self.document.all_lane_ids():
+            lane = self.document.find_lane(lane_id)
+            source = getattr(getattr(lane, "data", None), "path", None)
+            if source and os.path.exists(source) and os.path.samefile(source, path):
+                return True
+        return False
+
     def _on_save_data_requested(self, lane_id: LaneId, window: Any) -> None:
         """``データの保存``: 保存先を訊いてから :meth:`save_lane_data`。
 
@@ -1040,7 +1061,7 @@ class StudioController(QObject):
         ``ExecutionResult`` を持っていない (prompt25 確認事項(3))。
         """
         data = self._result_data(lane_id)
-        suggested = f"{getattr(data, 'name', '') or lane_id}.npz"
+        suggested = f"{getattr(data, 'name', '') or lane_id}_processed.npz"
         path, _chosen = QFileDialog.getSaveFileName(
             window, "波形処理済みデータを npz で保存", suggested, "npz (*.npz)"
         )

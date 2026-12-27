@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSplitter,
     QStyle,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -50,6 +51,7 @@ from src.seisbricks.app.commands import (
 )
 from src.seisbricks.app.document import Document
 from src.seisbricks.app.group_commands import resolve_fs
+from src.seisbricks.app.guide_steps import GuideInputs, group_button_hint, next_step
 from src.seisbricks.app.section_frame import write_section_csv
 from src.seisbricks.app import stage_window_registry
 from src.seisbricks.core.engine.cache import CacheStore
@@ -61,6 +63,7 @@ from src.seisbricks.core.ops.registry import OpRegistry
 from src.seisbricks.ui.controller import ControllerPreviewSource, StudioController
 from src.seisbricks.app.run_log import RunLog
 from src.seisbricks.core.ops.run_events import RunBegin, RunEnd
+from src.seisbricks.ui.docks.guide_bar import GuideBar, TargetHighlight
 from src.seisbricks.ui.docks.progress import ProgressDock, format_tqdm_line
 from src.seisbricks.ui.docks.run_log import RunLogDock
 from src.seisbricks.ui.grid_view.grid_stack_view import GridStackView
@@ -181,7 +184,18 @@ class MainWindow(QMainWindow):
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.splitter.addWidget(self.command_palette)
-        self.splitter.addWidget(self.grid_view)
+        self.guide_bar = GuideBar(self)
+        self.guide_bar.set_collapsed(app_settings.load_guide_hidden(self._settings))
+        self._guide_highlight = TargetHighlight(self)
+        self._guide_target: QWidget | None = None
+        self._guide_running: set[str] = set()
+        grid_side = QWidget(self)
+        column = QVBoxLayout(grid_side)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(self.grid_view, 1)
+        column.addWidget(self.guide_bar, 0)
+        self.splitter.addWidget(grid_side)
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
         palette_width = max(PALETTE_MIN_WIDTH, int(self.width() * PALETTE_WIDTH_RATIO))
@@ -247,6 +261,8 @@ class MainWindow(QMainWindow):
         すべての Stage 行が gather プレビューへ落ちる。"""
 
         self._skip_adjust_for_block: BlockId | None = None
+        self._tool_defaults: dict[str, Any] = {}
+        """ツールの欄に自動で入れた値 (``_sync_tool_defaults`` が、手で変えた欄を見分ける)。"""
         """設置直後の 1 回だけ 調整モード の入口を飛ばす
         (:meth:`_select_without_adjust_mode`)."""
 
@@ -280,6 +296,7 @@ class MainWindow(QMainWindow):
         self._connect()
         self.controller.document.add_listener(self._on_document_changed)
         self._on_document_changed(self.controller.document)
+        self._guide_ready = True
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt API
         """アプリ終了時の後始末 (R-10, distribution_design_report.md §4.3 の 7)。
@@ -412,6 +429,13 @@ class MainWindow(QMainWindow):
         palette = self.command_palette
         palette.open_data_panel.filesChosen.connect(self._on_files_chosen)
         palette.open_data_panel.datasheetRequested.connect(self.choose_datasheet)
+        palette.open_data_panel.groupRequested.connect(self.make_group)
+        self.guide_bar.locateRequested.connect(self._on_guide_locate)
+        self.guide_bar.collapsedChanged.connect(self._on_guide_collapsed)
+        self.splitter.splitterMoved.connect(lambda *_: self._refresh_guide())
+        palette.group_tool_palette.groupToolSelected.connect(
+            lambda *_: self._refresh_guide()
+        )
         palette.tool_palette.toolSelected.connect(self._on_tool_selected)
         palette.param_dock.goRequested.connect(self._on_go)
         palette.param_dock.cancelRequested.connect(self._on_cancel)
@@ -471,6 +495,9 @@ class MainWindow(QMainWindow):
         self.grid_view.groupSelectionChanged.connect(self._on_group_selection_changed)
         self.grid_view.analysisSelectionChanged.connect(
             self._on_analysis_selection_changed
+        )
+        self.grid_view.analysisSelectionChanged.connect(
+            lambda *_: self._refresh_guide()
         )
         self.grid_view.stageSelectionChanged.connect(self._on_stage_selection_changed)
         # prompt18 (v4 p.1): Stage 行のダブルクリック / 右クリック 結果を表示
@@ -721,7 +748,44 @@ class MainWindow(QMainWindow):
     def _on_tool_selected(self, op_id: str) -> None:
         registry = self.controller.registry
         op = registry.get(op_id) if op_id in registry else None
-        self.command_palette.param_dock.set_op(op, params=self._tool_initial_params(op))
+        dock = self.command_palette.param_dock
+        dock.set_op(op, params=self._tool_initial_params(op))
+        self._tool_defaults = dock.form.values() if dock.form is not None else {}
+
+    def _sync_tool_defaults(self, lane_ids: list) -> None:
+        """置く場所を選び直したら、``axis`` などの初期値をそのデータに合わせ直す。
+
+        ツールを先に選ぶ順序 (tool → 位置 → 設置) では、ツールを選んだ時点に
+        データが決まっておらず、データに無い軸が入ったままになる。合わせ直すのは
+        **自動で入った値のままの欄だけ**で、利用者が変えた欄には触らない。
+        置いたブロックを編集している間 (``変更``) も何もしない。
+        """
+        dock = self.command_palette.param_dock
+        if (
+            not lane_ids
+            or dock.op is None
+            or dock.form is None
+            or dock.is_adjusting
+            or dock.is_adjusting_analysis
+        ):
+            return
+        lane_id = LaneId(str(lane_ids[0]))
+        if self.controller._result_data(lane_id) is None:
+            return  # まだ計算前。軸が分からないうちに書き換えない。
+        fresh = self._tool_initial_params(dock.op, lane_id=lane_id) or {}
+        current = dock.form.values()
+        untouched = {
+            name: value
+            for name, value in fresh.items()
+            if name in self._tool_defaults
+            and current.get(name) == self._tool_defaults[name]
+        }
+        if not untouched:
+            return
+        dock.form.set_values(untouched)
+        # 欄の丸めを通った後の値を控える (次の比較で「手で変えた」と誤らない)。
+        shown = dock.form.values()
+        self._tool_defaults.update({name: shown[name] for name in untouched})
 
     def _on_tool_dropped(
         self, op_id: str, kind: str, row_position: int, slot: int, path=()
@@ -779,11 +843,17 @@ class MainWindow(QMainWindow):
         解析ブロックの軸 (:func:`analysis_axis_for`) を最優先に、無ければ
         対象列のデータが持つ軸を z > y > x で選ぶ —— Group tool の
         ``_analysis_params_for`` と同じ規則。``lane_id`` はドロップ先の列で、
-        省略時は列選択の先頭を使う。
+        省略時は ``_on_go`` の宛先と同じく「空セル > 列選択」の先頭を使う。
         """
         if op is None or "axis" not in op.param_schema.model_fields:
             return None
-        lane_ids = [lane_id] if lane_id is not None else self.grid_view.selected_lane_ids
+        target = self.grid_view.selected_target
+        if lane_id is not None:
+            lane_ids = [lane_id]
+        elif target is not None:
+            lane_ids = list(target[1])
+        else:
+            lane_ids = self.grid_view.selected_lane_ids
         data = self.controller._result_data(lane_ids[0]) if lane_ids else None
         axis = resolve_used_axis(
             analysis_axis_for(self.controller.document.all_groups()),
@@ -859,6 +929,7 @@ class MainWindow(QMainWindow):
         # 「ラベルは次に位置が選ばれた時点で消える」(prompt14 タスク3)
         self.command_palette.param_dock.clear_caution()
         self._update_param_dock_fs(lane_ids)
+        self._sync_tool_defaults(lane_ids)
         self.statusBar().showMessage(
             f"設置先: row {int(row_index)} の {len(lane_ids)} 列"
         )
@@ -1277,6 +1348,9 @@ class MainWindow(QMainWindow):
     def _on_lane_selection_changed(self, lane_ids: list) -> None:
         self.statusBar().showMessage(f"選択中のデータ列: {len(lane_ids)}")
         self._update_param_dock_fs(lane_ids)
+        self._sync_tool_defaults(lane_ids)
+        self._refresh_group_button()
+        self._refresh_guide()
 
     def _update_param_dock_fs(self, lane_ids: list) -> None:
         """特性曲線の横軸に使う fs を選択列から注入する (prompt9.md タスク5)。"""
@@ -1298,10 +1372,95 @@ class MainWindow(QMainWindow):
         # あればそちらを知らせる —— 「再計算完了」より優先度が高い。
         self._refresh_group_staleness()
 
+    def _lane_selection_counts(self) -> tuple[int, int, int]:
+        """``(root の列数, root で選択中, グループの中で選択中)`` (plan56 §4.3)。"""
+        root = {lane.id for lane in self.controller.document.grid.lanes}
+        selected = self.grid_view.selected_lane_ids
+        in_root = sum(lane_id in root for lane_id in selected)
+        return len(root), in_root, len(selected) - in_root
+
+    def _refresh_group_button(self) -> None:
+        n_lanes, n_selected, n_inner = self._lane_selection_counts()
+        self.command_palette.open_data_panel.set_group_state(
+            *group_button_hint(
+                n_lanes=n_lanes, n_selected=n_selected, n_selected_in_group=n_inner
+            )
+        )
+
     def _on_document_changed(self, document: Document) -> None:
         self.command_palette.open_data_panel.set_lane_count(len(document.grid.lanes))
         self._sync_group_tools_section(document)
         self._refresh_group_staleness()
+        self.command_palette.group_tool_palette.set_has_groups(
+            bool(document.all_groups())
+        )
+        self._refresh_group_button()
+        self._refresh_guide()
+
+    def _guide_inputs(self) -> GuideInputs:
+        n_lanes, n_selected, _inner = self._lane_selection_counts()
+        view = self.grid_view
+        gc = self.group_controller
+        analysis = "none"
+        block_id = view.selected_analysis_id
+        if block_id is not None:
+            run = gc.results.get(block_id)
+            if run is None:
+                analysis = "not_run"
+            elif not run.ok:
+                analysis = "failed"
+            else:
+                analysis = "completed" if gc.analysis_completed(block_id) else "stale"
+        op = self.command_palette.group_tool_palette.selected_op()
+        return GuideInputs(
+            n_lanes=n_lanes,
+            n_selected=n_selected,
+            n_groups=len(self.controller.document.all_groups()),
+            group_selected=view.selected_group_id is not None,
+            tool_name=op.display_name if op is not None else None,
+            analysis=analysis,
+            running=bool(self._guide_running),
+        )
+
+    def _refresh_guide(self) -> None:
+        step = next_step(self._guide_inputs())
+        palette = self.command_palette
+        self._guide_target = {
+            "open_button": palette.open_data_panel.open_button,
+            "group_button": palette.open_data_panel.group_button,
+            "group_tools": palette.group_tools_section,
+            "add_button": palette.group_tool_palette.add_button,
+        }.get(step.target)
+        self.guide_bar.set_step(step.title, step.body, can_locate=self._guide_target is not None)
+        self._guide_highlight.set_target(
+            None if self.guide_bar.is_collapsed else self._guide_target
+        )
+        self.guide_bar.point_at(self._guide_target or self.grid_view)
+
+    def _on_guide_locate(self) -> None:
+        palette = self.command_palette
+        in_group_tools = (
+            palette.group_tools_section,
+            palette.group_tool_palette.add_button,
+        )
+        if self._guide_target in in_group_tools:
+            palette.set_section_expanded("Group tools", True)
+        if self._guide_target is not None:
+            palette.reveal(self._guide_target)
+
+    def _on_guide_collapsed(self, collapsed: bool) -> None:
+        app_settings.save_guide_hidden(self._settings, collapsed)
+        self._refresh_guide()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        if getattr(self, "_guide_ready", False):
+            self._refresh_guide()
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().showEvent(event)
+        if getattr(self, "_guide_ready", False):
+            self._refresh_guide()
 
     def _refresh_group_staleness(self, *, announce: bool = True) -> None:
         """層2 / 層3 の可視化 (prompt12 タスク5)。
@@ -1384,6 +1543,7 @@ class MainWindow(QMainWindow):
             )
             return
         self.grid_view.select_group(group.id)
+        self.command_palette.reveal(self.command_palette.group_tools_section)
         self.statusBar().showMessage(
             f"{group.name} を作成しました({group.member_count()} 列)。"
         )
@@ -1399,6 +1559,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 "Group tools からマルチショット解析を選び「解析を追加」で配置します。"
             )
+        self._refresh_guide()
 
     # -- Group tools (タスク3, p.50-53) ----------------------------------
     def _analysis_params_for(self, op_id: str, group_id) -> dict | None:
@@ -1909,6 +2070,9 @@ class MainWindow(QMainWindow):
         self._analysis_progress_last = None
         self._analysis_progress_painted_at = 0.0
         self.statusBar().showMessage("グループ解析を実行中です…")
+        self._guide_running.add(str(block_id))
+        self._refresh_guide()
+        self.guide_bar.repaint()
 
     PROGRESS_REPAINT_INTERVAL_S = 0.05
     """``repaint()`` の最小間隔 (§5.3: 呼び過ぎると計算そのものが遅くなる)。"""
@@ -1992,6 +2156,8 @@ class MainWindow(QMainWindow):
         # ``section_frame_for`` が ``None`` を返すので**何も出ない**し、
         # 前回成功したときの絵があればそれは消えない (stale-while-revalidate)。
         self.grid_view.refresh_analysis_previews()
+        self._guide_running.discard(str(block_id))
+        self._refresh_guide()
         if run is None:
             return
         if not run.ok:
@@ -2025,9 +2191,12 @@ class MainWindow(QMainWindow):
 
     def open_project(self, path: str) -> None:
         project = self.group_controller.load(path)
+        self.controller.document.remove_listener(self._on_document_changed)
         self.controller.set_document(project.document)
         self.grid_view.set_document(project.document)
+        project.document.add_listener(self._on_document_changed)
         self.command_palette.caution_banner.clear()
+        self._on_document_changed(project.document)
         self.statusBar().showMessage(f"プロジェクトを読み込みました: {path}")
 
     def save_project_dialog(self) -> None:

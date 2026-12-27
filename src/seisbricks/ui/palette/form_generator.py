@@ -173,6 +173,10 @@ class ParamForm(QWidget):
             if color:
                 # ラベルだけ着色 (p.4-6 の作図: 入力ボックス自体は着色しない)。
                 label.setStyleSheet(f"color: {color};")
+            tooltip = hints.tooltips.get(name)
+            if tooltip:
+                label.setToolTip(tooltip)
+                editor.setToolTip(tooltip)
             target = (
                 self.advanced_section.body_layout if advanced else self._basic_layout
             )
@@ -348,7 +352,9 @@ class ParamForm(QWidget):
                 # 既定が None の ``Optional[float]``: 最小値を「空欄」として
                 # 扱い、``None`` と相互変換する (``basement_vs`` など)。
                 spin.setRange(0.0, float(high))
-                spin.setSpecialValueText("（自動）")
+                spin.setSpecialValueText(
+                    self.hints.blank_texts.get(name, "（自動）")
+                )
                 return spin, "optfloat"
             # int | float: keep an integral value integral so the existing
             # history-string format ("_Hp(p200-s800Hz)") does not become

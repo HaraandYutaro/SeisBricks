@@ -106,7 +106,8 @@ class Document:
         raise KeyError(f"unknown lane id: {lane_id!r}")
 
     def next_lane_order(self) -> int:
-        return max((lane.order for lane in self.grid.lanes), default=-1) + 1
+        columns = (*self.grid.lanes, *self.grid.group_lanes)
+        return max((column.order for column in columns), default=-1) + 1
 
     def lane_ids(self) -> set[LaneId]:
         return {lane.id for lane in self.grid.lanes}

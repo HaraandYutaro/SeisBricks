@@ -79,6 +79,13 @@ class SectionFrame:
     vmin: float | None = None
     vmax: float | None = None
 
+    y_edges: np.ndarray | None = None
+    """(Z+1,) 行の境目。Vs 断面では層の境目の深さ [m]。
+
+    ``y`` は行の**中心**なので、行の高さが揃っていないと境目は中心から正確には
+    決まらない。``None`` なら隣り合う中心の中点を境目とみなす。
+    """
+
     @property
     def shape(self) -> tuple[int, int]:
         """``(Z, K)``。"""
@@ -100,6 +107,91 @@ class SectionFrame:
         return (float(low), float(high))
 
 
+UNEVEN_TOLERANCE = 0.01
+"""セルの幅のばらつきが平均のこの割合以下なら、等間隔とみなす (丸め誤差の分)。"""
+
+REGULAR_CELLS = (1200, 2400)
+"""不等間隔の軸を割り当て直すときのセル数の下限と上限。"""
+
+
+def _axis_edges(axis: np.ndarray, edges: np.ndarray | None) -> np.ndarray | None:
+    """昇順の軸のセルの境目 (n+1,)。割り当て直せない軸なら ``None``。
+
+    ``edges`` が ``axis`` と食い違うとき (数が合わない、中心を挟んでいない) は
+    使わず、隣り合う中心の中点を境目とみなす。
+    """
+    if axis.size < 2 or not np.all(np.isfinite(axis)):
+        return None
+    step = np.diff(axis)
+    if not np.all(step > 0.0):
+        return None
+    if edges is not None:
+        edges = np.asarray(edges, dtype=float).ravel()
+        if (
+            edges.size == axis.size + 1
+            and np.all(np.diff(edges) > 0.0)
+            and np.all((edges[:-1] <= axis) & (axis <= edges[1:]))
+        ):
+            return edges
+    return np.concatenate(
+        [
+            [axis[0] - step[0] / 2.0],
+            (axis[:-1] + axis[1:]) / 2.0,
+            [axis[-1] + step[-1] / 2.0],
+        ]
+    )
+
+
+def _regular_axis(
+    axis: np.ndarray, edges: np.ndarray | None, cells: int | None
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """``(等間隔の中心, 元のセルの番号)``。もともと等間隔なら ``None``。"""
+    edges = _axis_edges(np.asarray(axis, dtype=float), edges)
+    if edges is None:
+        return None
+    width = np.diff(edges)
+    if np.ptp(width) <= UNEVEN_TOLERANCE * width.mean():
+        return None
+    low, high = float(edges[0]), float(edges[-1])
+    if cells is None:
+        # いちばん薄いセルにも 3 行は当てる (上限まで)
+        cells = int(np.clip(np.ceil(3.0 * (high - low) / width.min()), *REGULAR_CELLS))
+    centers = low + (np.arange(cells) + 0.5) * (high - low) / cells
+    index = np.searchsorted(edges, centers, side="right") - 1
+    return centers, np.clip(index, 0, width.size - 1)
+
+
+def regular_grid(
+    x: np.ndarray,
+    y: np.ndarray,
+    values: np.ndarray,
+    *,
+    y_edges: np.ndarray | None = None,
+    cells: tuple[int | None, int | None] = (None, None),
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """画像として描ける等間隔の格子 ``(x, y, values)`` にする。
+
+    画像は全部の行を同じ高さ、全部の列を同じ幅で描く。層の厚さが深さで違う
+    Vs 断面や、CMP が途中で抜けた断面をそのまま渡すと、値が違う深さ・違う位置に
+    出てしまう。**絵にする側は必ずここを通すこと** (拡大窓・サムネイル・画像保存)。
+
+    不等間隔の軸だけを細かい等間隔のセルに割り当て直す。値は補間しないので、
+    層ごとの一様な色も欠測 (``NaN``) もそのまま残る。等間隔の軸 (と昇順でない軸)
+    には触らず、両方ともそうなら渡された配列をそのまま返す。
+
+    :param cells: 割り当て直すときのセル数 ``(横, 縦)``。``None`` なら自動。
+    """
+    new_x = _regular_axis(x, None, cells[0])
+    new_y = _regular_axis(y, y_edges, cells[1])
+    if new_y is not None:
+        y, rows = new_y
+        values = np.asarray(values)[rows]
+    if new_x is not None:
+        x, columns = new_x
+        values = np.asarray(values)[:, columns]
+    return x, y, values
+
+
 def build_section_frame(result: Any, *, name: str = "") -> SectionFrame | None:
     """解析結果を :class:`SectionFrame` にする。**duck typing のみ**。
 
@@ -110,6 +202,8 @@ def build_section_frame(result: Any, *, name: str = "") -> SectionFrame | None:
     読む属性は必須 3 つ (``cmpx``/``depthz``/``vsgrid``) + 任意 4 つ
     (``x_label``/``y_label``/``value_label``/``y_down``/``zero_as_missing``)。
     任意属性が無ければ v9 以前と同じ絵になる (plan30 §12 G4)。
+
+    ``metadata["depth_edges"]`` (層の境目の深さ) があれば ``y_edges`` に渡す。
     """
     section = getattr(result, "section", _MISSING)
     if section is _MISSING:
@@ -150,6 +244,9 @@ def build_section_frame(result: Any, *, name: str = "") -> SectionFrame | None:
         return None  # 全 NaN の断面は「絵にならない」= プレビュー非対応
     low, high = (float(v) for v in np.percentile(finite, PERCENTILE_CLIP))
 
+    metadata = getattr(section, "metadata", None)
+    edges = metadata.get("depth_edges") if isinstance(metadata, dict) else None
+
     return SectionFrame(
         x=x,
         y=y,
@@ -161,6 +258,7 @@ def build_section_frame(result: Any, *, name: str = "") -> SectionFrame | None:
         y_down=bool(getattr(section, "y_down", True)),
         vmin=low,
         vmax=high,
+        y_edges=None if edges is None else np.asarray(edges, dtype=float).ravel(),
     )
 
 
@@ -204,10 +302,13 @@ def content_key(frame: SectionFrame) -> str:
     ``build_section_frame`` は Run のたびに新しいオブジェクトを作るので、
     ``id()`` で引くと**必ず**外れる。逆に中身が 1 セルでも動けば当たっては
     ならない。ハッシュに入れるのは :func:`render_image` が実際に読むもの
-    —— 3 つの配列と、色域と、軸の向きと、字面 —— で全部である。
+    —— 3 つの配列と、行の境目と、色域と、軸の向きと、字面 —— で全部である。
     """
     digest = hashlib.blake2b(digest_size=16)
-    for array in (frame.values, frame.x, frame.y):
+    arrays = [frame.values, frame.x, frame.y]
+    if frame.y_edges is not None:
+        arrays.append(frame.y_edges)
+    for array in arrays:
         contiguous = np.ascontiguousarray(array)
         digest.update(str(contiguous.shape).encode("utf-8"))
         digest.update(str(contiguous.dtype).encode("utf-8"))

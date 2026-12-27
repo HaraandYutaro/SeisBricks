@@ -19,27 +19,33 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from src.inversion.rayleigh.vp_rho import VpRhoRule
+
 
 @dataclass
 class LayeredEarthModel:
     """1D 層構造モデル。
 
-    Step ?-1a では vs のみが逆解析対象。h / vp / rho は与えられた値で固定。
+    vs のみが逆解析対象。h は固定。vp / rho も既定では固定で、``vp_rule`` があるときだけ
+    vs に合わせて決め直す。
 
     Fields
     ------
     vs : ndarray, shape=(n_layers,)
         各層の S 波速度 [m/s]。逆解析の更新対象。
     vp : ndarray, shape=(n_layers,)
-        各層の P 波速度 [m/s]。固定 (Step ?-1a)。
+        各層の P 波速度 [m/s]。``vp_rule`` が None なら固定。
     rho : ndarray, shape=(n_layers,)
-        各層の密度 [kg/m^3]。固定 (Step ?-1a)。
+        各層の密度 [kg/m^3]。``vp_rule`` が None なら固定。
     h : ndarray, shape=(n_layers,)
         各層の厚さ [m]。最下層は半空間 (慣習として np.inf を入れる)。
         Step ?-1a では固定 (engine による更新対象外)。h の更新は将来スライス。
     vs_bounds : tuple of two ndarrays, optional
         (lower, upper) の 1 対。各 shape=(n_layers,)。
         engine が各反復後に np.clip で射影する。None なら無拘束。
+    vp_rule : VpRhoRule, optional
+        ``copy_with_vs`` で vp / rho を vs に連動させる規則。None (既定) なら固定。
+        ``src.inversion.rayleigh.vp_rho.attach_vp_rule`` で付ける。
     """
 
     vs: np.ndarray
@@ -47,6 +53,7 @@ class LayeredEarthModel:
     rho: np.ndarray
     h: np.ndarray
     vs_bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None
+    vp_rule: Optional[VpRhoRule] = None
 
     def __post_init__(self) -> None:
         self.vs = np.asarray(self.vs, dtype=float)
@@ -76,17 +83,26 @@ class LayeredEarthModel:
         return int(self.vs.shape[0])
 
     def copy_with_vs(self, new_vs: np.ndarray) -> "LayeredEarthModel":
-        """vs のみ差し替えた新しいインスタンスを返す (h / vp / rho は不変)。"""
+        """vs を差し替えた新しいインスタンスを返す (h は不変)。
+
+        vp / rho は ``vp_rule`` が None なら不変、あればその規則で決め直す。
+        """
+        vs = np.asarray(new_vs, dtype=float).copy()
+        if self.vp_rule is None:
+            vp, rho = self.vp.copy(), self.rho.copy()
+        else:
+            vp, rho = self.vp_rule.apply(vs, self.rho)
         return LayeredEarthModel(
-            vs=np.asarray(new_vs, dtype=float).copy(),
-            vp=self.vp.copy(),
-            rho=self.rho.copy(),
+            vs=vs,
+            vp=vp,
+            rho=rho,
             h=self.h.copy(),
             vs_bounds=(
                 (self.vs_bounds[0].copy(), self.vs_bounds[1].copy())
                 if self.vs_bounds is not None
                 else None
             ),
+            vp_rule=self.vp_rule,
         )
 
 

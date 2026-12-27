@@ -43,6 +43,20 @@ _ORANGE = "#f5a623"
 _BLUE = "#1f6fd0"
 _PURPLE = "#8b2fc9"
 
+_PAVEMENT_TOOLTIP = (
+    "舗装の上で測ったときだけ、厚さと Vs の両方を入れます。\n"
+    "舗装はこの値に固定し、その下の地盤だけを解きます。\n"
+    "分からないときの目安:\n"
+    "  交通量の多い道  0.25 m・1300 m/s\n"
+    "  生活道路        0.10 m・800 m/s"
+)
+_BOUNDARY_TOOLTIP = (
+    "ボーリングや貫入試験で、層の境目の深さが分かっているときだけ入れます。\n"
+    "地表から浅い順に、コンマで区切ります（例 2, 5）。\n"
+    "層をこの深さで区切って解くので、境目の上下の Vs の差がはっきり出ます。\n"
+    "深さは測線全体で 1 組です。境目が大きく変わる測線では使いません。"
+)
+
 
 DATA_AXIS_PRIORITY: tuple[str, ...] = ("y", "z", "x")
 """``axis_from_data`` を宣言した op のコンボに並べる順。"""
@@ -67,6 +81,12 @@ class OpUiHints:
     fingerprint にも入る (案 A: 何で走ったかが params に残るほうが
     再現性が高い)。
     """
+
+    blank_texts: dict[str, str] = field(default_factory=dict)
+    """空欄にできる数値欄 (``Optional[float]``) の、空欄のときの表示。既定は「（自動）」。"""
+
+    tooltips: dict[str, str] = field(default_factory=dict)
+    """欄にマウスを重ねたときの説明 (ラベルと入力欄の両方に付ける)。無い欄には付けない。"""
 
     axis_from_data: bool = False
     """``axis`` のコンボを、グループのデータが**実際に持つ**軸だけに絞るか。
@@ -282,6 +302,12 @@ OP_UI_HINTS: dict[str, OpUiHints] = {
                 "forward",
                 "engine",
                 "n_layers",
+                "init_vs_rule",
+                "vp_rule",
+                "trim_picks",
+                "pavement_thickness",
+                "pavement_vs",
+                "layer_boundaries",
                 "basement_vs",
                 "love_n_layers",
                 "love_higher_mode_max",
@@ -302,6 +328,12 @@ OP_UI_HINTS: dict[str, OpUiHints] = {
             "forward": "順解析ソルバ",
             "engine": "逆解析エンジン",
             "n_layers": "層数",
+            "init_vs_rule": "初期 Vs の作り方",
+            "vp_rule": "Vp・密度の扱い",
+            "trim_picks": "誤ピックの除去",
+            "pavement_thickness": "舗装の厚さ [m]（空欄＝舗装なし）",
+            "pavement_vs": "舗装の Vs [m/s]（空欄＝舗装なし）",
+            "layer_boundaries": "層の境目の深さ [m]（例 2, 5。空欄＝指定なし）",
             "basement_vs": "基盤 Vs [m/s]（空欄＝自動で概算）",
             "love_n_layers": "層数 (Love)",
             "love_higher_mode_max": "高次モード上限 (Love)",
@@ -318,11 +350,22 @@ OP_UI_HINTS: dict[str, OpUiHints] = {
             "depth_factor": (0.1, 10.0),
             "n_layers": (1, 100),
             "basement_vs": (1.0, 10000.0),
+            "pavement_thickness": (0.01, 5.0),
+            "pavement_vs": (1.0, 5000.0),
             "love_n_layers": (1, 100),
             "love_higher_mode_max": (0, 10),
             "love_pso_n_runs": (1, 200),
             "love_pso_max_iter": (10, 5000),
             "love_sensitivity_cutoff": (0.0, 1.0),
+        },
+        blank_texts={
+            "pavement_thickness": "（舗装なし）",
+            "pavement_vs": "（舗装なし）",
+        },
+        tooltips={
+            "pavement_thickness": _PAVEMENT_TOOLTIP,
+            "pavement_vs": _PAVEMENT_TOOLTIP,
+            "layer_boundaries": _BOUNDARY_TOOLTIP,
         },
         # axis (対象軸) を最上段に。以下は plan40 §9 T1-3 の並び。
         order=(
@@ -338,6 +381,12 @@ OP_UI_HINTS: dict[str, OpUiHints] = {
             "forward",
             "engine",
             "n_layers",
+            "init_vs_rule",
+            "vp_rule",
+            "trim_picks",
+            "pavement_thickness",
+            "pavement_vs",
+            "layer_boundaries",
             "love_n_layers",
             "love_higher_mode_max",
             "love_pso_n_runs",
@@ -355,6 +404,12 @@ OP_UI_HINTS: dict[str, OpUiHints] = {
             "forward": ("method", ("haskell",)),
             "engine": ("method", ("haskell",)),
             "n_layers": ("method", ("haskell", "recommended")),
+            "init_vs_rule": ("method", ("recommended",)),
+            "vp_rule": ("method", ("recommended",)),
+            "trim_picks": ("method", ("recommended",)),
+            "pavement_thickness": ("method", ("haskell", "recommended")),
+            "pavement_vs": ("method", ("haskell", "recommended")),
+            "layer_boundaries": ("method", ("recommended",)),
             "love_n_layers": ("axis", ("y",)),
             "love_higher_mode_max": ("axis", ("y",)),
             "love_pso_n_runs": ("axis", ("y",)),

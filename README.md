@@ -10,7 +10,7 @@ GUI（**SeisBricks**）に解析ブロックを並べて、次のことができ
 - **表示**：波形（seismogram）、スペクトル、FFT と伝達関数、f-k、分散曲線、Vs 断面
 - **グループ解析**：CMP 相互相関ギャザー、表面波の逆解析（Rayleigh 波・Love 波の分散曲線 → Vs 断面。分散曲線は手動でピックできる）
 
-状態：pre-release（0.2.0）。実行ファイル形式の配布版はまだ公開していません。下の「インストール」の手順で、ソースから起動してください。
+状態：pre-release（0.3.0）。実行ファイル形式の配布版はまだ公開していません。下の「インストール」の手順で、ソースから起動してください。
 
 > この tree は、開発元のリポジトリから編集するものです。**直接編集しないでください。** 変更は開発元のリポジトリで手作業で取り込み、tree を再生成します。不具合の報告や修正の提案は issue / pull request で歓迎します（取り込みは手作業です）。
 
@@ -58,6 +58,8 @@ License が求めているのは、再配布のときに `LICENSE` と `NOTICE` 
    ```
 
 「SeisBricks」という窓が開けば完了です。試しに、左側の「Open/input data」から `sample_data/npz/realdata/776.npz` を開いてみてください。
+
+画面の使い方は、画像つきの[ユーザーガイド](docs/user-guide-free.md)にあります。
 
 > **AI に任せる場合**は、「README.md の『インストール』節に従って SeisBricks をインストールし、起動まで確認して」と頼んでください。AI は下の「[詳細手順（AI エージェント向け）](#詳細手順ai-エージェント向け)」に沿って進めます。
 
@@ -134,7 +136,7 @@ uv run python -m src.seisbricks --version
 uv run python packaging/launch_studio.py --smoke
 ```
 
-- 1 つ目の成功の判定：`SeisBricks <版>`（例：`SeisBricks 0.2.0`）の 1 行が表示され、終了コードが 0。
+- 1 つ目の成功の判定：`SeisBricks <版>`（例：`SeisBricks 0.3.0`）の 1 行が表示され、終了コードが 0。
 - 2 つ目の成功の判定：表示される JSON の `"passed"` が `true` で、終了コードが 0。
   - 所要時間は 10〜60 秒。
   - 画面の無い環境（SSH の接続先など）でも実行できる。
@@ -158,7 +160,8 @@ uv run python -m src.seisbricks
 | `Could not load the Qt platform plugin "xcb"` | Linux の system library が足りない | 手順 2 |
 | 日本語が □（豆腐）になる | 日本語フォントが無い（主に Linux） | 手順 2（`fonts-noto-cjk`） |
 | macOS で `numba` や `llvmlite` の解決・ビルドに失敗する | Intel Mac（x86_64）向けの配布パッケージが無い | 非対応。Apple Silicon の Mac を使う |
-| WSL2 で窓が出ない（`could not connect to display` など） | WSLg が使えない | Windows 側で `wsl --update` を実行し、WSL を再起動する |
+| `Cannot load backend 'qtagg' ... as 'headless' is currently running` | 画面に接続できない環境で起動した（SSH の接続先、`DISPLAY` が未設定または無効など） | デスクトップ画面のある環境で起動する。動作確認だけなら手順 5 の `--smoke` を使う（画面は不要）。WSL2 の場合は次の行 |
+| WSL2 で窓が出ない（`could not connect to display`、または上の `'headless' is currently running` など） | WSLg が使えない | Windows 側で `wsl --update` を実行し、WSL を再起動する |
 | データを開いても波形が出ない | `.npz` に必要なキーが無い、または名前が違う | 「[入力データ（.npz）の仕様](#入力データnpzの仕様)」の必須キーを確認する |
 | 起動後にエラーが出る、または窓が開かずに終わる | — | 下のログファイルを確認する |
 

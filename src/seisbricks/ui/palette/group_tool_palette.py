@@ -39,6 +39,9 @@ from src.seisbricks.ui.palette.tool_palette import ToolBlockButton
 
 _HINT_NO_GROUP = "グループ列を選択すると使用できます"
 _HINT_READY = "Group tool を選び「解析を追加」で配置します"
+_HINT_NO_GROUPS_YET = (
+    "先にデータ列を 2 つ以上選び、一番上の「グループ化 (group)」を押してください"
+)
 
 _GROUP_GAP = 10
 
@@ -98,7 +101,7 @@ class GroupToolPalette(QWidget):
         self.add_button.clicked.connect(self._on_add)
         layout.addWidget(self.add_button)
 
-        self.hint_label = QLabel(_HINT_NO_GROUP, self)
+        self.hint_label = QLabel(self)
         self.hint_label.setWordWrap(True)
         self.hint_label.setStyleSheet("color: #5a6472;")
         layout.addWidget(self.hint_label)
@@ -107,6 +110,7 @@ class GroupToolPalette(QWidget):
         self._button_widgets: list[GroupToolBlockButton] = []
         self._selected_op_id: str | None = None
         self._group_selected = False
+        self._has_groups = False
         if registry is not None:
             self.set_registry(registry)
         self._update_enabled()
@@ -162,6 +166,10 @@ class GroupToolPalette(QWidget):
         self._group_selected = bool(selected)
         self._update_enabled()
 
+    def set_has_groups(self, has_groups: bool) -> None:
+        self._has_groups = bool(has_groups)
+        self._update_enabled()
+
     @property
     def is_enabled_for_group(self) -> bool:
         return self._group_selected
@@ -171,7 +179,13 @@ class GroupToolPalette(QWidget):
         self.add_button.setEnabled(
             self._group_selected and self.selected_op_id() is not None
         )
-        self.hint_label.setText(_HINT_READY if self._group_selected else _HINT_NO_GROUP)
+        if self._group_selected:
+            hint = _HINT_READY
+        elif not self._has_groups:
+            hint = _HINT_NO_GROUPS_YET
+        else:
+            hint = _HINT_NO_GROUP
+        self.hint_label.setText(hint)
 
     # -- selection ------------------------------------------------------
     def selected_op_id(self) -> str | None:

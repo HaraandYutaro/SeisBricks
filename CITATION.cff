@@ -14,8 +14,8 @@ authors:
     given-names: "Yutaro"
     orcid: "https://orcid.org/0009-0006-4665-7958"
 repository-code: "https://github.com/HaraandYutaro/SeisBricks"
-version: "0.2.0"
-date-released: "2026-12-24"
+version: "0.3.0"
+date-released: "2026-12-27"
 license: Apache-2.0
 keywords:
   - seismic

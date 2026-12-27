@@ -104,6 +104,7 @@ class Pseudo2DSectionBuilder:
         depth_fraction: float = 0.5,
         depth_range: Optional[np.ndarray] = None,
         confidence_normalization: str = "per_cmp",
+        cell_bottom: Optional[float] = None,
     ) -> Pseudo2DVsSection:
         """per-CMP 1D inversion 結果から Pseudo2DVsSection を構築する。
 
@@ -150,6 +151,11 @@ class Pseudo2DSectionBuilder:
             正規化する。``"global"`` は感度の絶対値が CMP 間で桁違いのとき、
             感度の低い CMP を丸ごと ``sensitivitycutoff`` 未満に沈めるため、
             既定は ``"per_cmp"``。
+        cell_bottom : float or None
+            None (既定) なら断面の 1 行は 1 層。深さ [m] を渡すと、地表からその深さまでを、
+            層の境目で区切ったまま約 200 行に分ける。層が数枚しかないモデルで、境目を正しい
+            深さに描き、有効探査深度のマスクを層の途中で切るために使う。値は層のもので、
+            モデル (``percmpresults``) は変わらない。
 
         Returns
         -------
@@ -247,6 +253,28 @@ class Pseudo2DSectionBuilder:
         z_top = np.concatenate([[0.0], np.cumsum(h_display[:-1])])
         depthz = z_top + h_display / 2.0
         depthz_source = "model_h"
+        model_bottom = float(depthz[-1])
+        row_layer = np.arange(n_layers)
+        row_height = h_display
+        if cell_bottom is not None:
+            tops = np.cumsum(first_model.h[:-1])
+            model_bottom = float(cell_bottom)
+            if not (np.isfinite(model_bottom) and model_bottom > tops[-1]):
+                raise ValueError(
+                    "cell_bottom must be deeper than the last layer boundary "
+                    f"({tops[-1]:g} m); got {cell_bottom!r}"
+                )
+            marks = np.concatenate([[0.0], tops, [model_bottom]])
+            counts = np.ceil(np.diff(marks) / model_bottom * 200.0).astype(int)
+            depthz = np.concatenate(
+                [
+                    a + (np.arange(n) + 0.5) * (b - a) / n
+                    for a, b, n in zip(marks[:-1], marks[1:], counts)
+                ]
+            )
+            row_height = np.repeat(np.diff(marks) / counts, counts)
+            row_layer = np.repeat(row_layer, counts)
+            depthz_source = "cells"
 
         # --- depth_range は描画クリップ専用 (層厚には影響しない) ---
         z_lo = z_hi = None
@@ -258,7 +286,6 @@ class Pseudo2DSectionBuilder:
                     f"with z_min <= z_max; got {depth_range!r}"
                 )
             z_lo, z_hi = float(dr[0]), float(dr[1])
-            model_bottom = float(depthz[-1])
             if z_hi > model_bottom:
                 warnings.warn(
                     f"depth_range upper bound ({z_hi:.3f} m) is deeper than the "
@@ -272,9 +299,9 @@ class Pseudo2DSectionBuilder:
 
         # --- vsgrid ---
         K = cmpx.shape[0]
-        vsgrid = np.empty((n_layers, K), dtype=float)
+        vsgrid = np.empty((depthz.size, K), dtype=float)
         for k, r in enumerate(results):
-            vsgrid[:, k] = r.model.vs
+            vsgrid[:, k] = r.model.vs[row_layer]
 
         # depth_range 明示時の描画クリップ: レンジ外のセルを NaN 化
         if depth_range is not None:
@@ -305,7 +332,7 @@ class Pseudo2DSectionBuilder:
                 denom,
                 out=np.zeros_like(all_col_norms),
                 where=denom > 0.0,
-            )
+            )[row_layer]
         else:
             confidencegrid = None
 
@@ -383,5 +410,7 @@ class Pseudo2DSectionBuilder:
                 # depth_range 適用記録 (Step 4 — Vs section depth-range coverage fix)
                 depth_range=depth_range,
                 depthz_source=depthz_source,
+                # 断面の行の境目 [m] (len(depthz) + 1)。depthz は行の中心
+                depth_edges=np.concatenate([[0.0], np.cumsum(row_height)]),
             ),
         )

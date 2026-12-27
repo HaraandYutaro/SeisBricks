@@ -27,6 +27,7 @@ Two fallback strategies exist, both of them the mock's own words (p.72):
 from __future__ import annotations
 
 import logging
+import math
 import re
 import warnings
 from dataclasses import dataclass
@@ -186,6 +187,51 @@ class SurfaceWaveInversionParams(BaseModel):
     n_layers: int = Field(
         default=10, description="初期モデルの層数 (解析手法が haskell のときだけ使う)"
     )
+    init_vs_rule: Literal["third_wavelength", "linear"] = Field(
+        default="third_wavelength",
+        description=(
+            "初期 Vs の作り方 (解析手法が recommended のときだけ使う)。third_wavelength は"
+            " CMP ごとの分散曲線を 1/3 波長則で深さに写す、linear は代表 CMP の曲線から直線で置いて全 CMP に配る"
+        ),
+    )
+    vp_rule: Literal["ratio", "empirical", "fixed"] = Field(
+        default="ratio",
+        description=(
+            "Vp と密度の扱い (解析手法が recommended のときだけ使う)。ratio は Vp/Vs 比と"
+            "密度を保つ、empirical は Vs からの経験式 (地下水面が浅い地盤向け)、"
+            "fixed は初期値のまま"
+        ),
+    )
+    trim_picks: bool = Field(
+        default=True,
+        description=(
+            "自動ピックの両端から、波長がほぼ一定の偽の線と急な跳びを除く (解析手法が"
+            " recommended のときだけ使う。手動で直したピックには掛けない)"
+        ),
+    )
+    pavement_thickness: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        description=(
+            "舗装の厚さ [m] (空欄＝舗装なし。舗装の Vs と組で入れる。推定せず固定し、その下の"
+            "地盤だけを解く)。分からないときの目安は、交通量の多い道 0.25、生活道路 0.10"
+        ),
+    )
+    pavement_vs: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        description=(
+            "舗装の Vs [m/s] (空欄＝舗装なし。舗装の厚さと組で入れる)。分からないときの目安は、"
+            "交通量の多い道 1300、生活道路 800"
+        ),
+    )
+    layer_boundaries: str = Field(
+        default="",
+        description=(
+            "層の境目の深さ [m]。地表から浅い順に「2, 5」のように入れる (空欄＝指定なし。解析手法が"
+            " recommended のときだけ使う)。ボーリングや貫入試験で分かっているときに使う"
+        ),
+    )
     love_n_layers: int = Field(default=10, description="初期モデルの層数 (Love)")
     love_higher_mode_max: int = Field(default=4, description="高次モード上限 (Love)")
     love_pso_n_runs: int = Field(default=10, description="PSO 試行回数 (Love)")
@@ -253,7 +299,58 @@ class SurfaceWaveInversionParams(BaseModel):
                 "周波数範囲は 下限 < 上限 にしてください "
                 f"(下限={self.freq_min}, 上限={self.freq_max})。"
             )
+        if self._uses_pavement() and self.pavement_thickness >= self.max_depth:
+            raise ValueError("解析最大深度は舗装の厚さより深くしてください。")
+        self._boundary_depths()
         return self
+
+    def _boundary_depths(self) -> list[float]:
+        """「層の境目の深さ」の欄を数の並びにする。空欄と、欄が効かない設定では空。
+
+        読めない文字を黙って捨てると違う深さで解いてしまうので、必ずエラーにする。
+        """
+        text = self.layer_boundaries.strip()
+        if not text or self.axis != "z" or self.method != "recommended":
+            return []
+        for mark in "，、;":
+            text = text.replace(mark, ",")
+        try:
+            depths = [float(v) for v in text.rstrip(", ").split(",")]
+        except ValueError:
+            raise ValueError(
+                "層の境目の深さは、「2, 5」のように数字をコンマで区切って入れてください"
+                f" (入力={self.layer_boundaries!r})。"
+            ) from None
+        top = float(self.pavement_thickness) if self._uses_pavement() else 0.0
+        if not all(np.isfinite(depths)) or any(
+            b <= a for a, b in zip([top, *depths], depths)
+        ):
+            raise ValueError(
+                "層の境目の深さは、浅い順に、0 (舗装があるときは舗装の厚さ) より深い値で"
+                f"入れてください (入力={self.layer_boundaries!r})。"
+            )
+        return depths
+
+    def _uses_pavement(self) -> bool:
+        """舗装の層を固定して解くか。片方だけの入力と、使えない組み合わせは弾く。
+
+        レイリー波の逆解析 (recommended / haskell) 以外では欄が効かないので、
+        値が残っていても無視する。
+        """
+        if self.axis != "z" or self.method == "wavelength":
+            return False
+        given = (self.pavement_thickness is not None, self.pavement_vs is not None)
+        if not any(given):
+            return False
+        if not all(given):
+            raise ValueError(
+                "舗装の厚さと舗装の Vs は、両方を入力するか、両方を空欄にしてください。"
+            )
+        if self.method == "haskell" and self.forward != "thomson_haskell":
+            raise ValueError(
+                "舗装の設定は、順解析ソルバが thomson_haskell のときだけ使えます。"
+            )
+        return True
 
 
 RayleighInversionParams = SurfaceWaveInversionParams
@@ -272,6 +369,35 @@ def _inversion_label(method: Any, mode: Any) -> str:
         "lci_damped": "Haskell・減衰 LCI",
     }
     return names.get(str(mode), f"Haskell・{mode}")
+
+
+def _lci_progress_event(done: int, total: int, info: dict[str, Any]) -> PhaseEvent:
+    """LCI の反復中・終了の通知を ``PhaseEvent`` に直す (plan55 §5.4)。
+
+    ``total`` は反復の上限。早く止まるのが普通なので、終了時はバーを実際の
+    反復数で 100% にそろえ、上限は要約行に出す。
+    """
+    rms = info.get("joint_rms")
+    rms_text = ""
+    if rms is not None and math.isfinite(float(rms)):
+        rms_text = f"RMS {float(rms):.2f} m/s"
+    if not info.get("finished"):
+        return PhaseEvent(done=done, total=total, key="inversion", postfix=rms_text)
+
+    tail = f"、{rms_text}" if rms_text else ""
+    if info.get("converged"):
+        line = f"→ 収束（{done} 反復・上限 {total} 回{tail}）"
+    elif done >= total:
+        line = f"→ 上限 {total} 回に到達（収束せず{tail}）"
+    else:
+        line = f"→ {done} 反復で終了（収束せず・上限 {total} 回{tail}）"
+    # total=0 は RunLog が 1/1 に置き換えるので、0 反復のときは上限のまま残す
+    return PhaseEvent(
+        done=done,
+        total=done if done >= 1 else total,
+        key="inversion",
+        summary=(line,),
+    )
 
 
 def _translate_progress(
@@ -307,6 +433,8 @@ def _translate_progress(
     if phase == "inversion":
         if drop_inversion:
             return None
+        if info.get("finished") or "joint_rms" in info:
+            return _lci_progress_event(done, total, info)
         title = None
         if info.get("method") is not None:
             title = f"逆解析（{_inversion_label(info['method'], info.get('mode'))}）"
@@ -1188,15 +1316,29 @@ class SurfaceWaveInversionOp(_MixinGroupOp):
             kwargs["mode"] = "auto"
             kwargs["forward"] = "thomson_haskell"
             kwargs["n_layers"] = int(params.n_layers)
+            # この 3 つは減衰 LCI と組で確かめた設定。独立 1D には渡さない
+            # (鉛直の平滑化が無く、除去するとかえって Vs の誤差が増える)。
+            kwargs["init_vs_rule"] = params.init_vs_rule
+            kwargs["vp_rule"] = params.vp_rule
+            kwargs["trim_picks"] = bool(params.trim_picks)
+            if params._boundary_depths():
+                kwargs["layer_boundaries"] = params._boundary_depths()
         elif params.method == "haskell":
             kwargs["forward"] = params.forward
             kwargs["engine"] = params.engine
             kwargs["n_layers"] = int(params.n_layers)
             # mixin の既定が "auto" になったので、独立 1D の意味を保つ。
             kwargs["mode"] = "independent"
+        if params._uses_pavement():
+            kwargs["pavement_thickness"] = float(params.pavement_thickness)
+            kwargs["pavement_vs"] = float(params.pavement_vs)
         if str(params.axis) == "y":
             # Love 分岐: mixin にはピッキングまでを走らせ、断面は捨てる (plan40 §5.2)。
             kwargs["method"] = "wavelength"
+            kwargs.pop("init_vs_rule", None)
+            kwargs.pop("vp_rule", None)
+            kwargs.pop("trim_picks", None)
+            kwargs.pop("layer_boundaries", None)
             kwargs.pop("forward", None)
             kwargs.pop("engine", None)
             kwargs.pop("n_layers", None)

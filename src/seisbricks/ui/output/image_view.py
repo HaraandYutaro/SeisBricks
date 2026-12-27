@@ -44,7 +44,7 @@ from PySide6.QtCore import QRectF
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
-from src.seisbricks.app.section_frame import SectionFrame
+from src.seisbricks.app.section_frame import SectionFrame, regular_grid
 
 _JET_R_B64 = (
     "gAAA/4QAAP+JAAD/jQAA/5IAAP+WAAD/mwAA/58AAP+kAAD/qAAA/60AAP+yAAD/tgAA"
@@ -304,7 +304,10 @@ def render_image(
     if vmax is not None:
         high = float(vmax)
 
-    values = _resample(np.asarray(frame.values, dtype=float), width=width, height=height)
+    _, _, values = regular_grid(
+        frame.x, frame.y, frame.values, y_edges=frame.y_edges, cells=(width, height)
+    )
+    values = _resample(np.asarray(values, dtype=float), width=width, height=height)
     if not frame.y_down:
         values = values[::-1]
     rgba = np.ascontiguousarray(colorize(values, cmap=cmap, vmin=low, vmax=high))
@@ -648,26 +651,31 @@ class ImageFrameView(QWidget):
         if frame is None:
             return
         low, high = self.levels
-        rgba = colorize(frame.values, cmap=self._cmap, vmin=low, vmax=high)
+        # ImageItem は全部の行・列を同じ大きさで描くので、不等間隔の軸は先に
+        # 等間隔へ割り当て直す。``self._frame`` (CSV や読み取りの元) は変えない。
+        x, y, values = regular_grid(
+            frame.x, frame.y, frame.values, y_edges=frame.y_edges
+        )
+        rgba = colorize(values, cmap=self._cmap, vmin=low, vmax=high)
         # 軸順は __init__ で **このアイテムだけ** row-major にしてあるので、
         # ``(Z, K, 4)`` をそのまま渡せる (転置と全画素コピーが要らない)。
         self._image.setImage(rgba)
-        self._image.setRect(_extent(frame))
+        self._image.setRect(_extent(x, y))
         self._colorbar.setLevels((low, high))
         self._colorbar.setLabel("left", self._colorbar_label or frame.value_label)
         self._plot.vb.autoRange(padding=0.0)
         self._stale_label.setPos(float(frame.x[0]), float(frame.y[0]))
 
 
-def _extent(frame: SectionFrame) -> QRectF:
+def _extent(x: np.ndarray, y: np.ndarray) -> QRectF:
     """``ImageItem`` を実データ座標へ置くための矩形。
 
     格子点は**セルの中心**なので、両端に半セルずつ足して端が切れないように
     する (``pcolormesh(..., shading="auto")`` が中心格子に対してやることと
     同じ)。1 点しかない軸は隣が無く幅を測れないので、幅 1 とみなす。
     """
-    x0, x1 = _span(frame.x)
-    y0, y1 = _span(frame.y)
+    x0, x1 = _span(x)
+    y0, y1 = _span(y)
     return QRectF(x0, y0, x1 - x0, y1 - y0)
 
 

@@ -16,19 +16,26 @@ Vp/Vs 比 (Poisson 比が物理範囲) を満たす値を返す。
     (0.92 は ν=0.25 半空間の Rayleigh-Vs 比)。
   - Vp = sqrt(3) * Vs (ν=0.25)、rho は一定 (既定 2000 kg/m^3)。
   - vs_bounds は per-layer に (lower_factor * vs_init, upper_factor * vs_init)。
+
+``apply_third_wavelength_vs`` は、層厚などを引き継いだまま Vs だけを 1/3 波長則で
+分散曲線ごとに作り直す (``INIT_VS_RULES`` の ``"third_wavelength"``)。
+``split_at_boundaries`` は、ボーリングなどで分かっている境目の深さで層を区切り直す。
 """
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from src.inversion.rayleigh.model import LayeredEarthModel, PickedDispersionCurve
+from src.inversion.rayleigh.section_wavelength import wavelength_depth_profile
 
 
 _RAYLEIGH_VS_RATIO = 0.92
 _SQRT3 = float(np.sqrt(3.0))
+
+INIT_VS_RULES = ("linear", "third_wavelength")
 
 
 def build_default_init_model(
@@ -153,4 +160,128 @@ def build_default_init_model(
         rho=rho_init,
         h=h,
         vs_bounds=(vs_lo, vs_hi),
+    )
+
+
+def apply_third_wavelength_vs(
+    template: LayeredEarthModel,
+    picked: PickedDispersionCurve,
+    *,
+    vs_bounds_factor: Tuple[float, float] = (0.5, 2.0),
+) -> LayeredEarthModel:
+    """``template`` の Vs を、``picked`` から 1/3 波長則で作り直した複製を返す。
+
+    分散曲線の各点を ``z = c / (3 f)``、``Vs = c / 0.92`` に写し、層の中心深さへ
+    線形内挿する (Hayashi 2008 京都大学博士論文、Hayashi 2012 GeoCongress)。
+    点の範囲より浅い側・深い側は端の値で一定とする。
+
+    層厚と密度は ``template`` のまま。Vp は層ごとの Vp/Vs 比を保ち、``vs_bounds`` は
+    新しい Vs に ``vs_bounds_factor`` を掛けて作り直す。``vp_rule`` は引き継がないので、
+    規則はこの後に ``attach_vp_rule`` で付ける。
+
+    初期モデルを替えても、Vp を連動させた逆解析の結果はほとんど変わらない。主な用途は、
+    初期 Vs の周りを探す大域探索で、探索範囲を CMP ごとに合わせること。
+    """
+    z, vs_at_z = wavelength_depth_profile(
+        picked, depth_factor=3.0, vs_ratio=_RAYLEIGH_VS_RATIO
+    )
+    if z.size == 0:
+        raise ValueError("picked has no usable points (need f > 0 and c > 0)")
+
+    # 最下層 (半空間) は厚さが無いので、直上の層の半分だけ潜った深さで代表させる
+    # (build_default_init_model と同じ)。
+    z_top = np.concatenate([[0.0], np.cumsum(template.h[:-1])])
+    z_center = z_top + 0.5 * np.append(template.h[:-1], template.h[-2])
+    vs = np.interp(z_center, z, vs_at_z)
+
+    return _replace_vs(template, vs, vs_bounds_factor)
+
+
+def split_at_boundaries(
+    model: LayeredEarthModel,
+    boundaries: Sequence[float],
+    *,
+    vs_bounds_factor: Tuple[float, float] = (0.4, 2.5),
+) -> LayeredEarthModel:
+    """``boundaries`` [m] (浅い順) だけで層を区切ったモデルを返す。
+
+    層は境目と境目の間に 1 つずつ、最後の境目より下は半空間で、``len(boundaries) + 1`` 層。
+    Vs・Vp/Vs 比・密度は、``model`` の、各層の中心深さでの値を引き継ぐ (半空間は、最後の境目の
+    1.25 倍の深さの値)。``vp_rule`` は引き継がないので、この後に ``attach_vp_rule`` で付ける。
+
+    ``vs_bounds_factor`` の既定がほかの初期モデルより広いのは、境目で Vs が急に変わる地盤では、
+    なめらかな初期値が層の Vs から大きく離れるため。
+    """
+    b = np.asarray(boundaries, dtype=float)
+    if b.ndim != 1 or b.size == 0 or not np.all(np.isfinite(b)):
+        raise ValueError(f"boundaries must be finite depths; got {boundaries!r}")
+    if b[0] <= 0.0 or np.any(np.diff(b) <= 0.0):
+        raise ValueError(
+            f"boundaries must be positive and increasing; got {boundaries!r}"
+        )
+    edges = np.concatenate([[0.0], b, [1.5 * b[-1]]])
+    row = np.searchsorted(
+        np.cumsum(model.h[:-1]), 0.5 * (edges[1:] + edges[:-1]), side="right"
+    )
+    vs = model.vs[row]
+    lo_f, hi_f = vs_bounds_factor
+    return LayeredEarthModel(
+        vs=vs,
+        vp=model.vp[row],
+        rho=model.rho[row],
+        h=np.append(np.diff(edges[:-1]), np.inf),
+        vs_bounds=(lo_f * vs, hi_f * vs),
+    )
+
+
+def suppress_lateral_outliers(
+    models: Sequence[LayeredEarthModel],
+    *,
+    window: int = 5,
+    vs_bounds_factor: Tuple[float, float] = (0.5, 2.0),
+) -> List[LayeredEarthModel]:
+    """隣り合う ``window`` 個の CMP の中央値から桁違いに外れた層の Vs だけを、中央値に替える。
+
+    外れ値とみなすのは、中央値がその層の探索範囲 (Vs の ``vs_bounds_factor`` 倍) に
+    入らないとき。それ以外の層と CMP は変えない。
+
+    1/3 波長則は分散曲線の値をそのまま Vs にするので、ピックの外れ値が 1 点あるだけで、
+    その CMP の Vs が隣と桁違いになったり、最下層が上の層より遅くなって基本モードが
+    存在しなくなったりする。中央値と比べるので、断層のような段差は残る。
+
+    測線の端では窓を内側に寄せ、CMP が ``window`` 個に満たないときは全 CMP を使う。
+    CMP が 3 個未満なら、外れ値を見分けられないので何もしない。
+    """
+    K = len(models)
+    if K < 3:
+        return list(models)
+    width = min(int(window), K)
+    vs = np.array([m.vs for m in models], dtype=float)
+    lo_f, hi_f = vs_bounds_factor
+    out = []
+    for k, m in enumerate(models):
+        start = min(max(k - width // 2, 0), K - width)
+        median = np.median(vs[start : start + width], axis=0)
+        bad = (median < lo_f * vs[k]) | (median > hi_f * vs[k])
+        out.append(
+            _replace_vs(m, np.where(bad, median, vs[k]), vs_bounds_factor)
+            if np.any(bad)
+            else m
+        )
+    return out
+
+
+def _replace_vs(
+    model: LayeredEarthModel,
+    vs: np.ndarray,
+    vs_bounds_factor: Tuple[float, float],
+) -> LayeredEarthModel:
+    """層厚・密度・層ごとの Vp/Vs 比を保ち、Vs と ``vs_bounds`` を作り直す。"""
+    lo_f, hi_f = vs_bounds_factor
+    return LayeredEarthModel(
+        vs=vs,
+        vp=model.vp / model.vs * vs,
+        rho=model.rho.copy(),
+        h=model.h.copy(),
+        vs_bounds=(lo_f * vs, hi_f * vs),
     )

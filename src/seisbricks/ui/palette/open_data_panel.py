@@ -22,6 +22,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.seisbricks.app.guide_steps import group_button_hint
+from src.seisbricks.ui.grid_view.lane_menu import MAKE_GROUP
+
 DATA_FILTER = "Shot data (*.npz *.sg2 *.seg2 *.DAT *.dat);;すべてのファイル (*)"
 
 
@@ -30,6 +33,7 @@ class OpenInputDataPanel(QWidget):
 
     filesChosen = Signal(list)
     datasheetRequested = Signal()
+    groupRequested = Signal()
 
     def __init__(self, parent: QWidget | None = None, *, start_dir: str = "") -> None:
         super().__init__(parent)
@@ -59,6 +63,20 @@ class OpenInputDataPanel(QWidget):
         self.status_label = QLabel("データ列: 0", self)
         layout.addWidget(self.status_label)
 
+        self.group_button = QPushButton(MAKE_GROUP, self)
+        self.group_button.setFont(font)
+        self.group_button.setMinimumHeight(32)
+        self.group_button.clicked.connect(lambda: self.groupRequested.emit())
+        layout.addWidget(self.group_button)
+
+        self.group_hint_label = QLabel(self)
+        self.group_hint_label.setWordWrap(True)
+        self.group_hint_label.setStyleSheet("color: #5a6472;")
+        layout.addWidget(self.group_hint_label)
+        self.set_group_state(
+            *group_button_hint(n_lanes=0, n_selected=0, n_selected_in_group=0)
+        )
+
     def request_files(self) -> list[str]:
         paths, _ = QFileDialog.getOpenFileNames(
             self, "ショットデータを選択", self.start_dir, DATA_FILTER
@@ -69,6 +87,10 @@ class OpenInputDataPanel(QWidget):
 
     def set_lane_count(self, count: int) -> None:
         self.status_label.setText(f"データ列: {count}")
+
+    def set_group_state(self, enabled: bool, hint: str) -> None:
+        self.group_button.setEnabled(enabled)
+        self.group_hint_label.setText(hint)
 
     def set_datasheet_path(self, path: str | None) -> None:
         self.datasheet_path = path or None

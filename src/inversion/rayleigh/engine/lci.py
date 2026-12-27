@@ -44,11 +44,17 @@ bounds (vs_bounds) は各反復後に np.clip で射影する。
   - n_iter >= max_iter
   - joint unweighted RMS <= rms_tol
   - step が改善せず joint RMS が増加 → 早期終了 (converged=False のままでよい)
+
+既知の欠陥: 減衰が無く、既定の lambda_v = lambda_h = 1.0 はデータ項に対して桁違いに
+大きいので、1 歩も進まず初期モデルを返すことがある (そのときは警告する)。
+rayleigh_inversion(mode="lci_damped") はこのクラスではなく派生クラス DampedLCIEngine で解く。
+本クラスは派生クラスの部品と、直接 import するコードのために残している。
 """
 
 from __future__ import annotations
 
-from typing import List, Sequence, Tuple
+import warnings
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import scipy.sparse as sp
@@ -125,8 +131,16 @@ class LCIEngine(InversionEngine):
         cmp_x: np.ndarray,
         picks: Sequence[PickedDispersionCurve],
         init_models: Sequence[LayeredEarthModel],
+        *,
+        on_iter: Optional[Callable[..., None]] = None,
     ) -> LCIProfileResult:
-        """全 K CMP を同時逆解析する LCI のメインルーチン。"""
+        """全 K CMP を同時逆解析する LCI のメインルーチン。
+
+        ``on_iter`` を渡すと、外側反復が受理された直後に
+        ``on_iter(it, max_iter, joint_rms=<受理後の joint RMS>)`` を 1 回呼ぶ
+        (``it`` は 1 から ``n_iter`` まで連続)。棄却された反復では呼ばない。
+        計算結果は変えず、callback の例外は握りつぶさない。
+        """
         K = len(picks)
         if len(init_models) != K:
             raise ValueError(
@@ -267,12 +281,22 @@ class LCIEngine(InversionEngine):
                 joint_rms = new_joint
                 n_iter_total = it
                 joint_rms_history.append(joint_rms)
+                if on_iter is not None:
+                    on_iter(it, max_iter, joint_rms=float(joint_rms))
                 if joint_rms <= rms_tol:
                     converged = True
                     break
             else:
                 joint_rms_history.append(joint_rms)
                 break
+
+        if n_iter_total == 0 and not converged and max_iter > 0:
+            warnings.warn(
+                "LCIEngine は 1 歩も更新できず、初期モデルをそのまま返しました "
+                f"(lambda_v={lam_v:g}, lambda_h={lam_h:g})。"
+                "DampedLCIEngine (重みは自動) を使ってください",
+                stacklevel=2,
+            )
 
         # per-CMP results を構築 (最終モデルでの Jacobian を再評価)
         per_cmp_results: List[RayleighInversionResult] = []

@@ -17,7 +17,7 @@ selected tool's field count.
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtWidgets import (
     QFrame,
     QScrollArea,
@@ -115,6 +115,18 @@ class CommandPalette(QScrollArea):
             self.group_tools_section.title(),
             self.param_section.title(),
         ]
+
+    def reveal(self, widget: QWidget) -> None:
+        """``widget`` が一番上に来るまで左パレットをスクロールする。
+
+        区画を開いた直後は配置がまだ古いので、次のイベントループで位置を読む。
+        """
+
+        def scroll() -> None:
+            top = widget.mapTo(self.widget(), QPoint(0, 0)).y()
+            self.verticalScrollBar().setValue(max(0, top - 8))
+
+        QTimer.singleShot(0, self, scroll)
 
     # -- collapse/expand (prompt10.md タスク2) ---------------------------
     def set_section_expanded(

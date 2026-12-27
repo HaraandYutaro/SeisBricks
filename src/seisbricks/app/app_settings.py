@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 DATASHEET_PATH_KEY = "datasheet_path"
+GUIDE_HIDDEN_KEY = "guide_hidden"
 
 LEGACY_ORG_APP = ("seismo_studio", "seismo_studio")
 """SeisBricks へ改名する前の保存名。初回に 1 度だけ値を引き継ぐ (旧設定は消さない)。"""
@@ -49,3 +50,19 @@ def save_datasheet_path(settings: Any, path: str | None) -> None:
         settings.setValue(DATASHEET_PATH_KEY, value)
     else:
         settings[DATASHEET_PATH_KEY] = value
+
+
+def load_guide_hidden(settings: Any) -> bool:
+    if hasattr(settings, "value"):
+        raw = settings.value(GUIDE_HIDDEN_KEY)
+    else:
+        raw = settings.get(GUIDE_HIDDEN_KEY)
+    return str(raw).lower() in ("1", "true")  # QSettings は文字列で返すことがある
+
+
+def save_guide_hidden(settings: Any, hidden: bool) -> None:
+    value = "1" if hidden else "0"
+    if hasattr(settings, "setValue"):
+        settings.setValue(GUIDE_HIDDEN_KEY, value)
+    else:
+        settings[GUIDE_HIDDEN_KEY] = value

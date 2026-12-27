@@ -362,6 +362,7 @@ def _base_specs(base) -> tuple[WiggleSpec | None, ImageSpec | None]:
             vmin=float(vmin),
             vmax=float(vmax),
             colorbar_label=base.colorbar_label,
+            y_edges=frame.y_edges,
         )
     return None, None
 
