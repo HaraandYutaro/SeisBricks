@@ -39,9 +39,10 @@ NEED_DATASHEET_MESSAGE = (
 
 _TRAILING_DIGITS = re.compile(r"(\d+)$")
 
-_datasheet_cache: tuple[tuple[str, int, int], object] | None = None
-"""``load_datasheet`` の直近 1 件: ``((path, mtime_ns, size), index)``。
-複数ファイルを同時に開いても Excel を何度も開かないため。"""
+_datasheet_cache: tuple[tuple, object] | None = None
+"""``load_datasheet`` の直近 1 件: ``(((path, mtime_ns, size), …), index)``。
+複数ファイルを同時に開いても Excel を何度も開かないため。CSV はシートごとに
+ファイルが分かれるので、全ファイルの状態を鍵に入れる。"""
 
 
 def obs_id_from_path(path) -> str | None:
@@ -52,10 +53,13 @@ def obs_id_from_path(path) -> str | None:
 
 def _load_datasheet_cached(datasheet_path: str):
     global _datasheet_cache
-    from src.converter.datasheet_parser import load_datasheet
+    from src.converter.datasheet_parser import datasheet_files, load_datasheet
 
-    st = os.stat(datasheet_path)
-    key = (str(datasheet_path), st.st_mtime_ns, st.st_size)
+    files = [datasheet_path]
+    if str(datasheet_path).lower().endswith(".csv"):
+        files = list(datasheet_files(datasheet_path).values())
+    stats = [(str(f), os.stat(f)) for f in files]
+    key = tuple((name, st.st_mtime_ns, st.st_size) for name, st in stats)
     if _datasheet_cache is not None and _datasheet_cache[0] == key:
         return _datasheet_cache[1]
     index = load_datasheet(datasheet_path)
@@ -86,6 +90,19 @@ def _check_datasheet(path, datasheet_path) -> tuple[Preflight, str | None, str]:
             Preflight.NEED_DATASHEET,
             obs_id,
             f"datasheet に obs_id {obs_id} がありません。",
+        )
+    # 行の中身も読込時と同じ規則で調べる。ここで通すと、load_dataset が警告だけ
+    # 出して仮の位置 (震源 0 m・間隔 1 m) で開いてしまう。
+    from src.converter.datasheet_parser import get_record
+
+    try:
+        get_record(index, obs_id)
+    except Exception as exc:  # noqa: BLE001 - 事前チェックは投げない契約
+        detail = str(exc).replace(f" of datasheet '{index.path}'", "")
+        return (
+            Preflight.NEED_DATASHEET,
+            obs_id,
+            f"datasheet の No {obs_id} の行に不備があります: {detail}",
         )
     return (
         Preflight.OK_DATASHEET,

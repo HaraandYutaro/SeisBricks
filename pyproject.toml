@@ -1,6 +1,6 @@
 [project]
 name = "seisbricks-free"
-version = "0.3.1"
+version = "0.4.0"
 description = "SeisBricks free edition: seismic data processing and surface-wave analysis"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -729,7 +729,7 @@ class MainWindow(QMainWindow):
             self,
             "データシートを選択",
             self._datasheet_start_dir(),
-            "データシート (*.xlsx *.xlsm);;すべてのファイル (*)",
+            "データシート (*.xlsx *.xlsm *.csv);;すべてのファイル (*)",
         )
         if path:
             self.set_datasheet_path(path)

@@ -97,6 +97,7 @@ from typing import Any, Mapping, Union
 
 from src.converter.datasheet_parser import (
     NormalizedMetadata,
+    expand_receiver_metadata,
     get_record,
     load_datasheet,
 )
@@ -677,7 +678,7 @@ def _dict_to_metadata(
             f"{MISSING_GEOMETRY_MESSAGE}"
         )
 
-    return NormalizedMetadata(**kwargs)
+    return expand_receiver_metadata(NormalizedMetadata(**kwargs))
 
 
 def _backup_existing(path: Path) -> Path:

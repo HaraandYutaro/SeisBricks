@@ -8,6 +8,10 @@ the repository's AI-refactor rules, §3 and §6). Its sole responsibility is
 to read a survey datasheet workbook and turn one observation row into a
 normalized in-memory record.
 
+A ``.csv`` path is read as the template layout with one file per sheet: the
+given file is ``Parameters`` and the optional sheets are the files next to it
+(:func:`datasheet_files`).
+
 Two layouts are recognised (``docs/datasheet_guide_free.md`` of the repository):
 
 - **template** (``sample_data/datasheet/datasheet.xlsx``, 2026-10-18): a
@@ -75,8 +79,12 @@ Design boundaries for this slice (intentionally narrow):
 
 from __future__ import annotations
 
+import csv
+import io
 import logging
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
+from datetime import date
 from pathlib import Path
 from typing import Any, Dict, Iterator, Mapping, Optional, Tuple, Union
 
@@ -101,6 +109,11 @@ _SHEET_PARAMETERS: str = "Parameters"
 _SHEET_SOURCE_XZ: str = "source_x"
 # Legacy amenomiya-type workbooks carry the arc-length source here.
 _SHEET_LEGACY_SOURCE: str = "source"
+# CSV input: one file per template sheet, "<stem>_<sheet>.csv".
+_CSV_SUFFIX: str = ".csv"
+_CSV_OPTIONAL_SHEETS: Tuple[str, ...] = (_SHEET_DISTANCE, _SHEET_Z, _SHEET_SOURCE_XZ)
+# Excel's "CSV UTF-8" writes a BOM; its plain "CSV" on Japanese Windows is cp932.
+_CSV_ENCODINGS: Tuple[str, ...] = ("utf-8-sig", "cp932")
 # How far down to look for a sheet's ``No`` header row.
 _HEADER_SEARCH_ROWS: int = 10
 
@@ -225,12 +238,13 @@ class NormalizedMetadata:
 
         The length of the first given per-channel array (``z_distance``,
         ``x_distance``, ``distance``; :func:`get_record` guarantees they
-        agree), or ``num_sensor`` when none is given.
+        agree). When none is given, the last channel number of the channel
+        ranges (at least ``num_sensor``).
         """
         for arr in (self.z_distance, self.x_distance, self.distance):
             if arr:
                 return len(arr)
-        return int(self.num_sensor)
+        return _total_channels(_axis_channels_of(self), int(self.num_sensor))
 
 
 @dataclass(frozen=True)
@@ -269,8 +283,29 @@ class DatasheetIndex:
 # ---------------------------------------------------------------------------
 
 
+def datasheet_files(path: Union[str, Path]) -> Dict[str, Path]:
+    """Sheet name -> existing file, for a datasheet given as CSV files.
+
+    ``path`` is the ``Parameters`` file, named ``<stem>.csv`` or
+    ``<stem>_Parameters.csv``. The optional sheets are ``<stem>_distance.csv``,
+    ``<stem>_z_distance.csv`` and ``<stem>_source_x.csv`` in the same folder;
+    those that do not exist are left out (= the sheet is absent).
+    """
+    path = Path(path)
+    stem = path.stem.removesuffix(f"_{_SHEET_PARAMETERS}")
+    files = {_SHEET_PARAMETERS: path}
+    for sheet in _CSV_OPTIONAL_SHEETS:
+        sibling = path.with_name(f"{stem}_{sheet}{path.suffix}")
+        if sibling.is_file():
+            files[sheet] = sibling
+    return files
+
+
 def load_datasheet(path: Union[str, Path]) -> DatasheetIndex:
     """Open the canonical workbook read-only and build a :class:`DatasheetIndex`.
+
+    A ``.csv`` path is read as the template layout, one file per sheet
+    (see :func:`datasheet_files`).
 
     The Excel workbook is opened with ``read_only=True, data_only=True``
     and closed before this function returns. The returned index holds
@@ -289,7 +324,10 @@ def load_datasheet(path: Union[str, Path]) -> DatasheetIndex:
     if not path.exists():
         raise FileNotFoundError(f"Datasheet not found: {path}")
 
-    wb = xl.load_workbook(path, read_only=True, data_only=True)
+    if path.suffix.lower() == _CSV_SUFFIX:
+        wb: Any = _CsvBook(datasheet_files(path))
+    else:
+        wb = xl.load_workbook(path, read_only=True, data_only=True)
     try:
         layout = "template" if _SHEET_PARAMETERS in wb.sheetnames else "legacy"
         meta_sheet = _SHEET_PARAMETERS if layout == "template" else _SHEET_META
@@ -454,17 +492,21 @@ def get_record(
         index.distance_records, index.distance_row_numbers
     )
 
-    if index.layout == "template":
-        # Per-receiver values -> total-channel space (the contract of
-        # NormalizedMetadata / the sidecar JSON / dataset_loader).
-        z_arr = _expand_receiver_values(
-            z_arr, axis_channels, num_sensor, obs_id=obs_id,
-            sheet=_SHEET_Z, row=z_row_num, path=index.path,
+    # Per-receiver values -> total-channel space (the contract of
+    # NormalizedMetadata / the sidecar JSON / dataset_loader). Each sheet is
+    # handled on its own: one row may give 'distance' per channel and
+    # 'z_distance' per receiver.
+    z_arr, x_arr, distance_arr = (
+        _to_total_channels(
+            arr, axis_channels, num_sensor, layout=index.layout,
+            obs_id=obs_id, sheet=sheet, row=row, path=index.path,
         )
-        distance_arr = _expand_receiver_values(
-            distance_arr, axis_channels, num_sensor, obs_id=obs_id,
-            sheet=_SHEET_DISTANCE, row=distance_row_num, path=index.path,
+        for arr, sheet, row in (
+            (z_arr, _SHEET_Z, z_row_num),
+            (x_arr, _SHEET_X, x_row_num),
+            (distance_arr, _SHEET_DISTANCE, distance_row_num),
         )
+    )
 
     # Per-channel arrays are indexed in total-channel space. A survey
     # may record several components per physical sensor (e.g. amenomiya:
@@ -574,6 +616,66 @@ def get_record(
 # ---------------------------------------------------------------------------
 # Internal helpers.
 # ---------------------------------------------------------------------------
+
+
+_CSV_NUMBER = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?")
+
+
+def _csv_value(text: str) -> Any:
+    """A CSV cell as openpyxl would return it: ``None`` / int / float / str.
+
+    Integers with a leading zero stay strings (``"0568"`` is a label that
+    must match the digits of the SEG-2 file name).
+    """
+    s = text.strip()
+    if not s:
+        return None
+    if not _CSV_NUMBER.fullmatch(s):
+        return s
+    if re.fullmatch(r"[+-]?\d+", s):
+        return int(s) if str(int(s)) == s else s
+    return float(s)
+
+
+class _CsvSheet:
+    """The part of an openpyxl worksheet this module uses, over one CSV file."""
+
+    def __init__(self, title: str, path: Path) -> None:
+        self.title = title
+        raw = path.read_bytes()
+        for encoding in _CSV_ENCODINGS:
+            try:
+                text = raw.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            raise ValueError(
+                f"CSV datasheet '{path}' is neither UTF-8 nor Shift_JIS (cp932)."
+            )
+        self._rows = [
+            tuple(_csv_value(cell) for cell in row)
+            for row in csv.reader(io.StringIO(text, newline=""))
+        ]
+
+    def iter_rows(
+        self, min_row: int = 1, max_row: Optional[int] = None, values_only: bool = True
+    ) -> Iterator[Tuple[Any, ...]]:
+        return iter(self._rows[min_row - 1 : max_row])
+
+
+class _CsvBook:
+    """The part of an openpyxl workbook this module uses, over CSV files."""
+
+    def __init__(self, files: Mapping[str, Path]) -> None:
+        self._sheets = {name: _CsvSheet(name, p) for name, p in files.items()}
+        self.sheetnames = list(self._sheets)
+
+    def __getitem__(self, name: str) -> _CsvSheet:
+        return self._sheets[name]
+
+    def close(self) -> None:
+        """Nothing to close: the files are read in full."""
 
 
 def _obs_key(value: Any) -> Optional[str]:
@@ -846,6 +948,11 @@ def _chs_indices(spec: Any) -> Tuple[int, ...]:
     """
     if spec is None or isinstance(spec, bool):
         return ()
+    if isinstance(spec, date):  # datetime is a subclass
+        raise ValueError(
+            f"the cell holds a date ({spec:%Y-%m-%d}), not a channel range; Excel "
+            f"turns '1-24' into a date unless the cell is formatted as text"
+        )
     if isinstance(spec, (int, float)):
         if float(spec) != int(spec) or int(spec) < 1:
             raise ValueError(f"invalid channel number {spec!r}")
@@ -868,6 +975,117 @@ def _chs_indices(spec: Any) -> Tuple[int, ...]:
     return tuple(out)
 
 
+def _axis_channels_of(md: NormalizedMetadata) -> Dict[str, Tuple[int, ...]]:
+    """Channel numbers per component of ``md``; ``{}`` when a range is not
+    readable here (``dataset_loader._parse_chs_range`` then reports it)."""
+    out: Dict[str, Tuple[int, ...]] = {}
+    for axis in ("x", "y", "z"):
+        spec = getattr(md, f"{axis}_chs_range")
+        try:
+            if isinstance(spec, (list, tuple)):  # allowed in a sidecar
+                channels = tuple(int(v) for v in spec)
+            else:
+                channels = _chs_indices(spec)
+        except (TypeError, ValueError):
+            return {}
+        if channels:
+            out[axis] = channels
+    return out
+
+
+def _total_channels(
+    axis_channels: Mapping[str, Tuple[int, ...]], num_sensor: int
+) -> int:
+    """The last channel number of the ranges, at least ``num_sensor``."""
+    return max([num_sensor, *(max(c) for c in axis_channels.values())])
+
+
+def _covers_all_channels(
+    axis_channels: Mapping[str, Tuple[int, ...]], total: int
+) -> bool:
+    return len({ch for c in axis_channels.values() for ch in c}) == total
+
+
+def expand_receiver_metadata(md: NormalizedMetadata) -> NormalizedMetadata:
+    """``md`` with its per-receiver arrays expanded to total-channel space.
+
+    For sidecars written before 2026-12-29, which could hold one value per
+    receiver for a multi-component record. Anything else is returned as is.
+    """
+    num_sensor = int(md.num_sensor)
+    axis_channels = _axis_channels_of(md)
+    total = _total_channels(axis_channels, num_sensor)
+    if total == num_sensor or not _covers_all_channels(axis_channels, total):
+        return md
+    if any(len(c) != num_sensor for c in axis_channels.values()):
+        return md
+    changes = {}
+    for name in ("z_distance", "x_distance", "distance"):
+        arr = getattr(md, name)
+        if arr is not None and len(arr) == num_sensor:
+            changes[name] = _place_receiver_values(arr, axis_channels, total)
+    return replace(md, **changes) if changes else md
+
+
+def _to_total_channels(
+    values: Optional[Tuple[float, ...]],
+    axis_channels: Mapping[str, Tuple[int, ...]],
+    num_sensor: int,
+    *,
+    layout: str,
+    obs_id: Any,
+    sheet: str,
+    row: Optional[int],
+    path: Path,
+) -> Optional[Tuple[float, ...]]:
+    """One row of a per-channel sheet -> total-channel space.
+
+    A multi-component row may give one value per receiver (expanded onto every
+    component) or repeat the receivers once per component (kept as is). The
+    template refuses repeats that disagree; legacy rows of any other length
+    are left to the length checks of :func:`get_record`.
+    """
+    if values is None:
+        return None
+    total = _total_channels(axis_channels, num_sensor)
+    if (
+        total > num_sensor
+        and len(values) == total
+        and _covers_all_channels(axis_channels, total)
+    ):
+        if layout == "template":
+            first, *others = axis_channels.values()
+            for other in others:
+                for i, (a, b) in enumerate(zip(first, other), start=1):
+                    if abs(values[a - 1] - values[b - 1]) > 1e-6:
+                        raise ValueError(
+                            f"Observation id '{obs_id}': sheet '{sheet}' row "
+                            f"{row} of datasheet '{path}' gives different "
+                            f"positions for receiver {i} (ch{a}="
+                            f"{values[a - 1]:g}, ch{b}={values[b - 1]:g})."
+                        )
+        return values
+    if layout != "template" and (total == num_sensor or len(values) != num_sensor):
+        return values
+    return _expand_receiver_values(
+        values, axis_channels, num_sensor,
+        obs_id=obs_id, sheet=sheet, row=row, path=path,
+    )
+
+
+def _place_receiver_values(
+    values: Tuple[float, ...],
+    axis_channels: Mapping[str, Tuple[int, ...]],
+    total: int,
+) -> Tuple[Optional[float], ...]:
+    """``values[i]`` at the i-th channel of every range; ``None`` in the gaps."""
+    out: list = [None] * total
+    for channels in axis_channels.values():
+        for i, ch in enumerate(channels):
+            out[ch - 1] = values[i]
+    return tuple(out)
+
+
 def _expand_receiver_values(
     values: Optional[Tuple[float, ...]],
     axis_channels: Mapping[str, Tuple[int, ...]],
@@ -878,7 +1096,7 @@ def _expand_receiver_values(
     row: Optional[int],
     path: Path,
 ) -> Optional[Tuple[float, ...]]:
-    """Template per-receiver values -> total-channel space.
+    """Per-receiver values -> total-channel space.
 
     ``values[i]`` is receiver ``i+1``; every component's channel range gets
     the same receiver values, so the result can be sliced by any component's
@@ -896,10 +1114,7 @@ def _expand_receiver_values(
     if not axis_channels:
         return values
     total = max(max(c) for c in axis_channels.values())
-    out: list = [None] * total
-    for channels in axis_channels.values():
-        for i, ch in enumerate(channels):
-            out[ch - 1] = values[i]
+    out = _place_receiver_values(values, axis_channels, total)
     if any(v is None for v in out):
         missing = [i + 1 for i, v in enumerate(out) if v is None]
         raise ValueError(
@@ -907,7 +1122,7 @@ def _expand_receiver_values(
             f"{missing[:10]} unassigned in datasheet '{path}'; per-receiver "
             f"sheets need ranges that cover 1..{total} without gaps."
         )
-    return tuple(out)
+    return out
 
 
 def _build_header_index(
@@ -1025,6 +1240,7 @@ def _coerce_float(
 __all__ = [
     "DatasheetIndex",
     "NormalizedMetadata",
+    "datasheet_files",
     "load_datasheet",
     "get_record",
 ]

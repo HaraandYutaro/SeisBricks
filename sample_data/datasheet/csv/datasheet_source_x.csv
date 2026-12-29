@@ -1,0 +1,4 @@
+﻿"(Optional) Source elevation and horizontal position. If left blank, the active source would be assumed to be located at “source”(m) on the ground surface. The ground surface uses the curve created by “z_distance.” If you assume a subsurface source, please fill values for both source_x and source_z.",,,,,,,,,,,,,
+Labels that match the number at the end of the sg2 filename.,Altitude of the source (m):float,Horizontal location of the source (m):float,,,,,,,,,,,
+No,source_z,source_x,,,,,,,,,,,
+1021,,,,,,,,,,,,,

@@ -256,6 +256,14 @@ class NpzShotDataRef:
         data = SingleProcesser(
             self.path, datasheet_path=self.datasheet_path, obs_id=self.obs_id
         )
+        # 仮の位置 (震源 0 m・間隔 1 m) のデータは画面に出さない。開くときの検査
+        # (datasheet_preflight) の後に .json や datasheet が無くなった場合の備え。
+        if getattr(data, "metadata_is_fallback", False):
+            raise ValueError(
+                f"{os.path.basename(self.path)} の位置情報を読めません。"
+                "サイドカー JSON が無く、datasheet からも作れませんでした。"
+                "この列を削除し、データシートを設定してからデータを開き直してください。"
+            )
         # 読込時に常に距離順へ並べる (ツールの「距離順ソート」ブロックの代わり)。
         # geometry もこの並びから作られるので、波形・ch 番号・位置が揃う。
         data.sort_distance()

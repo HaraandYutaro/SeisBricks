@@ -1,0 +1,4 @@
+﻿Required parameter,,At least one of these parameters is required,,,Required if “distance” is blank.,,Optional,,,Optional,,
+Labels:str that match the number at the end of the sg2 filename.,Source location [m]:float. on the curve along the survey line,Parallel to the straight survey line and horizontal,Perpendicular to the straight survey line and horizontal,Vertical direction,Nominal receiver spacing [m]:float,Location:float of the receiver with the smallest along-line coordinate,"Polarity reversal: bool. If 1, reverse the sign; 0, do not.",,,Label:str for Vibration Method,Label:str for Survey Line Conditions,"unit for amplitude( if geophone, 'v')"
+No,source(m),x_chs,y_chs,z_chs,interval,sensor1,x_reverse,y_reverse,z_reverse,shot,condition,unit
+1021,8.925,,1-96,,0.15,0,,,,SHリッカー50Hz,ST2-2-60,
