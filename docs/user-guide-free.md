@@ -477,13 +477,13 @@ Vs の値は、分散曲線のピックで決まります。断面を使う前�
 分散曲線の 1 点（周波数 $f$、位相速度 $c$）の波長は、次の式です。
 
 $$
-\lambda = \frac{c}{f} \tag{1}
+\lambda = \frac{c}{f} \qquad (1)
 $$
 
 「波長–深度変換（I-A）」は、各点を次の深さと Vs に置きます。 $a$ は「深度換算係数」です。
 
 $$
-z = \frac{\lambda}{a}, \qquad V_s = \frac{c}{0.92} \tag{2}
+z = \frac{\lambda}{a}, \qquad V_s = \frac{c}{0.92} \qquad (2)
 $$
 
 0.92 は、ポアソン比 0.25 の一様な地盤での、レイリー波と S 波の速度の比です。「初期 Vs の作り方」の `third_wavelength` は、式 (2) で $a = 3$ とした値を使います。
@@ -491,13 +491,13 @@ $$
 「誤ピックの除去」は、次の傾きが 0.7 を超えた所で曲線を打ち切ります。波長が一定の偽の筋では、傾きが 1 になります。
 
 $$
-\frac{d\ln c}{d\ln f} > 0.7 \tag{3}
+\frac{d\ln c}{d\ln f} > 0.7 \qquad (3)
 $$
 
 `recommended` の逆解析は、次の $\Phi$ を小さくする Vs を探します。
 
 $$
-\Phi(\mathbf{m}) = \sum_i \left( \frac{c_i^{\mathrm{obs}} - c_i(\mathbf{m})}{\sigma_i} \right)^2 + \lambda_v \lVert \mathbf{D}_v \mathbf{m} \rVert^2 + \lambda_h \lVert \mathbf{D}_h \mathbf{m} \rVert^2 \tag{4}
+\Phi(\mathbf{m}) = \sum_i \left( \frac{c_i^{\mathrm{obs}} - c_i(\mathbf{m})}{\sigma_i} \right)^2 + \lambda_v \lVert \mathbf{D}_v \mathbf{m} \rVert^2 + \lambda_h \lVert \mathbf{D}_h \mathbf{m} \rVert^2 \qquad (4)
 $$
 
 | 記号 | 意味 | 単位 |
@@ -513,7 +513,7 @@ $$
 「Vp・密度の扱い」の `empirical` は、次の式を使います（Vp・Vs は km/s、密度 $\rho$ は g/cm³）。
 
 $$
-V_p = 1.29 + 1.11 V_s, \qquad \rho = 1.2475 + 0.399 V_p - 0.026 V_p^2 \tag{5}
+V_p = 1.29 + 1.11 V_s, \qquad \rho = 1.2475 + 0.399 V_p - 0.026 V_p^2 \qquad (5)
 $$
 
 ### 5.7 先行研究
@@ -603,13 +603,13 @@ $$
 「波長–深度変換（I-A）」は、各点を次の深さと Vs に置きます。
 
 $$
-z = \frac{1}{a} \frac{c}{f}, \qquad V_s = c \tag{6}
+z = \frac{1}{a} \frac{c}{f}, \qquad V_s = c \qquad (6)
 $$
 
 逆解析は、地盤の層構造 $\mathbf{m}$ から計算する分散関数 $D$ が、ピックした点で 0 に近くなる Vs を探します。 $D = 0$ となる速度が、その地盤のラブ波の位相速度です。
 
 $$
-F(\mathbf{m}) = \sum_i \frac{\ln\left(1 + \lvert D(f_i, c_i, \mathbf{m}) \rvert\right)}{\sigma_i} \tag{7}
+F(\mathbf{m}) = \sum_i \frac{\ln\left(1 + \lvert D(f_i, c_i, \mathbf{m}) \rvert\right)}{\sigma_i} \qquad (7)
 $$
 
 | 記号 | 意味 | 単位 |
