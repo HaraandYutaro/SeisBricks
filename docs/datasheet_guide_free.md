@@ -345,6 +345,7 @@ Excel と CSV のどちらでも、書く内容と読み取り方は同じです
 | `invalid channel range …` | ch 範囲を、半角で `1-24` のように書き直す |
 | `gives … receiver values, but the channel ranges have …` | `distance` / `z_distance` の値の数を、ch 範囲の受振器数に合わせる |
 | `gives different positions for receiver …` | 成分の数だけ繰り返した位置が、成分どうしで違う。同じ値にそろえるか、1 成分分だけ書く |
+| `polarity reversal must be 0 or 1` | `*_reverse` には `0` か `1` だけを書く。空欄は `0` と同じ |
 | `各受信機の位置情報を教えてください。…`(日本語) | `interval` と `sensor1` の両方か、`distance` を書く |
 
 **データシートを直しても反映されないとき**：`.json` が既にあると、データシートは読まれません。
